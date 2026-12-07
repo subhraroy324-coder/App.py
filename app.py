@@ -1,5 +1,6 @@
 # ============================================================
-#  SHAYAN_EXPLORER · OSINT API CONTROL CENTER (v5)
+#  SHAYAN_EXPLORER · OSINT API CONTROL CENTER (v6)
+#  + All new endpoints (voter, gst, vehicle, pan, fastag...)
 #  + Music API + Enhanced Telegram Bot (24/7 polling)
 # ============================================================
 
@@ -28,26 +29,28 @@ except Exception: pass
 ADMIN_USER = os.environ.get("ADMIN_USER", "vernex")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "vernex@16vx")
 SECRET_KEY = os.environ.get("SECRET_KEY", "shayan-explorer-super-secret-key")
+
+# 🔴 Upstream OSINT API (same key for ALL endpoints)
 UPSTREAM_BASE = os.environ.get("UPSTREAM_BASE", "https://ft-osint-api.duckdns.org/api").rstrip("/")
 UPSTREAM_KEY  = os.environ.get("UPSTREAM_KEY", "explorer16")
-BRAND = os.environ.get("BRAND", "SHAYAN_EXPLORER")
 
-# 🔴 YOUR TELEGRAM — CHANGE THIS to your real username (without @)
+# Music API (different provider)
+MUSIC_API_BASE = os.environ.get("MUSIC_API_BASE", "https://music-downoader-api.froxtdevil.workers.dev").rstrip("/")
+
+BRAND = os.environ.get("BRAND", "SHAYAN_EXPLORER")
 TELEGRAM_CONTACT = os.environ.get("TELEGRAM_CONTACT", "asgardx5").strip().lstrip("@")
 TELEGRAM_URL = f"https://t.me/{TELEGRAM_CONTACT}"
 
-# 🔴 HARDCODED BOT TOKEN (as requested) — still overridable via env/DB
 HARDCODED_BOT_TOKEN = "9017352035:AAE7cyFPnM0N30zQHv7DC4O5pBnD-1XJ1Lo"
-
-# Music API (new)
-MUSIC_API_BASE = os.environ.get("MUSIC_API_BASE", "https://music-downoader-api.froxtdevil.workers.dev").rstrip("/")
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", JSON_SORT_KEYS=False)
 
 # ----------------------------- TOOLS ------------------------------
+# Every tool uses the same upstream base + key. Just path + params change.
 TOOLS = [
+    # --- Original tools ---
     {"id": "pk",          "label": "Phone Lookup (PK)",   "params": ["num"],             "path": "pk"},
     {"id": "number",      "label": "Number Lookup",       "params": ["num"],             "path": "number"},
     {"id": "name",        "label": "Name Lookup",         "params": ["name"],            "path": "name"},
@@ -76,6 +79,22 @@ TOOLS = [
     {"id": "tg",          "label": "Telegram Username",   "params": ["info"],            "path": "tg"},
     {"id": "tgidinfo",    "label": "Telegram ID → Num",   "params": ["id"],              "path": "tgidinfo"},
     {"id": "numleak",     "label": "Number Leak Check",   "params": ["num"],             "path": "numleak"},
+
+    # --- NEW v6 endpoints (same base + same key) ---
+    {"id": "voter",       "label": "Voter ID Lookup",     "params": ["id"],                        "path": "voter"},
+    {"id": "num2pic",     "label": "Number → Picture",    "params": ["number"],                    "path": "num2pic"},
+    {"id": "name2gstin",  "label": "Name → GSTIN",        "params": ["name"],                      "path": "name2gstin"},
+    {"id": "panadv",      "label": "PAN Advanced",        "params": ["pan"],                       "path": "panadv"},
+    {"id": "gstreturns",  "label": "GST Returns",         "params": ["gstin", "financial_year"],   "path": "gstreturns"},
+    {"id": "gstin2pan",   "label": "GSTIN → PAN",         "params": ["gstin"],                     "path": "gstin2pan"},
+    {"id": "fastag",      "label": "FASTag Info",         "params": ["vehicle"],                   "path": "fastag"},
+    {"id": "rcpdf",       "label": "RC PDF",              "params": ["vehicle"],                   "path": "rcpdf"},
+    {"id": "num2veh",     "label": "Number → Vehicle",    "params": ["num"],                       "path": "num2veh"},
+    {"id": "rcchip",      "label": "RC Chip Info",        "params": ["vehicle"],                   "path": "rcchip"},
+    {"id": "veh2",        "label": "Vehicle Info v2",     "params": ["vehicle"],                   "path": "veh2"},
+    {"id": "pantogstin",  "label": "PAN → GSTIN",         "params": ["pan"],                       "path": "pantogstin"},
+
+    # --- Music (separate provider) ---
     {"id": "music",       "label": "Music Downloader",    "params": ["song"],            "path": "__MUSIC__"},
 ]
 TOOL_MAP = {t["id"]: t for t in TOOLS}
@@ -184,7 +203,6 @@ def humanize_expiry(exp):
     if secs < 86400: return f"in {secs//3600}h"
     return f"in {secs//86400}d"
 
-# ⭐ Parse duration string like "1s", "30m", "2h", "7d", "1y" → timedelta
 def parse_duration(s):
     if not s: return None
     s = str(s).strip().lower()
@@ -209,7 +227,6 @@ def set_setting(key, value):
              (key, value if value is not None else ''))
 
 def get_bot_token():
-    # Priority: DB setting → env → hardcoded token
     return get_setting("tg_bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", "") or HARDCODED_BOT_TOKEN
 def get_bot_chat():    return get_setting("tg_chat_id") or os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "")
 def get_bot_secret():  return get_setting("tg_webhook_secret") or os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
@@ -294,7 +311,7 @@ def log_request(key, name, tool, query, status):
 # ============================================================
 #          TELEGRAM BOT (24/7 polling + commands)
 # ============================================================
-TG_STATE = {}  # per-chat state for multi-step wizard
+TG_STATE = {}
 TG_OFFSET = 0
 
 def _tg_api(method, **params):
@@ -332,7 +349,6 @@ def _fmt_duration(td):
     return " ".join(parts) or f"{total}s"
 
 def _create_member(username, password, duration_str):
-    """Returns (ok, message)"""
     username = (username or "").strip()
     if len(username) < 3 or len(username) > 30 or not all(c.isalnum() or c in "-_." for c in username):
         return False, "❌ Invalid username. Use 3-30 chars: letters/numbers/-/_/."
@@ -342,7 +358,6 @@ def _create_member(username, password, duration_str):
     if not td:
         return False, "❌ Invalid duration. Use e.g. <code>1s</code>, <code>30m</code>, <code>2h</code>, <code>7d</code>, <code>1y</code>."
     expires_at = iso(now_utc() + td)
-    # If password empty → generate random
     if not password:
         password = _gen_password(12)
     db_write("INSERT INTO members(username,password_hash,name,created_at,status,created_by,expires_at) VALUES(?,?,?,?,?,?,?)",
@@ -358,14 +373,7 @@ def _create_member(username, password, duration_str):
         f"🌐 <b>Login URL:</b>\n<code>{base}/admin/login</code>\n\n"
         "<i>Tap any code block to copy.</i>"
     )
-    _tg_send_to_admin(text)
     return True, text
-
-def _tg_send_to_admin(text, exclude_chat=None):
-    """Send a message to the admin chat + reply to caller if different."""
-    chat = get_bot_chat().strip()
-    if chat:
-        _tg_send(chat, text)
 
 def _tg_reply(chat_id, text):
     return _tg_send(chat_id, text)
@@ -386,7 +394,6 @@ def tg_handle_update(update):
     low = text.lower()
     if "@" in low: low = low.split("@")[0]
 
-    # ---------- /start /help ----------
     if low in ("/start", "/help"):
         _tg_reply(chat_id,
             "🤖 <b>SHAYAN_EXPLORER · Member Bot</b>\n\n"
@@ -422,10 +429,8 @@ def tg_handle_update(update):
         _tg_reply(chat_id, "\n".join(lines))
         return
 
-    # ---------- One-line: /generate_key [password] [username] [time] ----------
     if low.startswith("/generate_key"):
         parts = text.split()
-        # /generate_key pw user time  → parts[1], [2], [3]
         if len(parts) < 4:
             _tg_reply(chat_id,
                 "❗ <b>Usage:</b> <code>/generate_key [password] [username] [time]</code>\n\n"
@@ -443,12 +448,9 @@ def tg_handle_update(update):
             _tg_reply(chat_id, "❌ Invalid duration. Use <code>1s</code> <code>30m</code> <code>2h</code> <code>7d</code> <code>1y</code>.")
             return
         ok, message = _create_member(username, "", duration)
-        if not ok:
-            _tg_reply(chat_id, message); return
         _tg_reply(chat_id, message)
         return
 
-    # ---------- Step-by-step wizard: /generatekey ----------
     if low in ("/generatekey", "/generate"):
         TG_STATE[chat_id] = {"step": "password", "data": {}}
         _tg_reply(chat_id,
@@ -462,7 +464,6 @@ def tg_handle_update(update):
         _tg_reply(chat_id, "Unknown command. Send /help")
         return
 
-    # ---------- Wizard step 1: password ----------
     if state["step"] == "password":
         if text != ADMIN_PASS:
             TG_STATE.pop(chat_id, None)
@@ -476,7 +477,6 @@ def tg_handle_update(update):
             "(letters, numbers, dot, dash, underscore only):")
         return
 
-    # ---------- Wizard step 2: username ----------
     if state["step"] == "username":
         username = text.strip()
         if len(username) < 3 or len(username) > 30 or not all(c.isalnum() or c in "-_." for c in username):
@@ -494,7 +494,6 @@ def tg_handle_update(update):
             "<code>1s</code> · <code>30m</code> · <code>2h</code> · <code>7d</code> · <code>1y</code>")
         return
 
-    # ---------- Wizard step 3: duration ----------
     if state["step"] == "duration":
         td = parse_duration(text.strip())
         if not td:
@@ -503,8 +502,6 @@ def tg_handle_update(update):
         username = state["data"]["username"]
         TG_STATE.pop(chat_id, None)
         ok, message = _create_member(username, "", text.strip())
-        if not ok:
-            _tg_reply(chat_id, message); return
         _tg_reply(chat_id, message)
         return
 
@@ -517,16 +514,13 @@ def telegram_webhook():
     except Exception: pass
     return ("ok", 200)
 
-# ---------- 24/7 POLLING THREAD ----------
 def _bot_poller():
-    """Long-polling loop so the bot runs without a public webhook URL."""
     global TG_OFFSET
-    time.sleep(3)  # give the server a moment to boot
+    time.sleep(3)
     token = get_bot_token()
     if not token:
         print("[bot] No token — poller not started.")
         return
-    # Remove any stale webhook so polling works
     try:
         requests.post(f"https://api.telegram.org/bot{token}/deleteWebhook",
                       json={"drop_pending_updates": False}, timeout=10)
@@ -580,7 +574,7 @@ def proxy(tool_id):
         if not v: return jsonify(ok=False, error=f"Missing parameter '{p}'"), 400
         params[p] = v
 
-    # ---------- Special: Music API (no upstream key needed) ----------
+    # ---------- Music API (different upstream) ----------
     if t["path"] == "__MUSIC__":
         try:
             up = requests.get(f"{MUSIC_API_BASE}/search", params={"song": params["song"]}, timeout=45)
@@ -600,7 +594,7 @@ def proxy(tool_id):
         log_request(user_key, row["name"], tool_id, str(params), "OK")
         return jsonify(data), up.status_code
 
-    # ---------- Normal OSINT proxy ----------
+    # ---------- Normal OSINT proxy (same base + same key for all) ----------
     payload = dict(params); payload["key"] = UPSTREAM_KEY
     try:
         up = requests.get(f"{UPSTREAM_BASE}/{t['path']}", params=payload, timeout=45)
@@ -638,6 +632,7 @@ def root(): return redirect("/admin")
 def health():
     return jsonify(ok=True, brand=BRAND, time=iso(now_utc()), db=DB_PATH,
                    telegram=bool(get_bot_token()), contact=TELEGRAM_CONTACT,
+                   upstream=UPSTREAM_BASE, tools=len(TOOLS),
                    music_api=True, bot_polling=True)
 
 @app.route("/admin/login", methods=["GET", "POST"])
@@ -652,7 +647,6 @@ def admin_login():
         if not ok_admin:
             member_row = db_one("SELECT * FROM members WHERE username = ? AND status = 'active'", (u,))
             if member_row and check_password_hash(member_row["password_hash"], p):
-                # check member expiry
                 mexp = parse_iso(member_row.get("expires_at"))
                 if mexp and now_utc() >= mexp:
                     if wants_json: return jsonify(ok=False, error="Member login expired"), 401
@@ -864,7 +858,6 @@ def api_member_delete(mid):
     db_write("DELETE FROM members WHERE id = ?", (mid,))
     return jsonify(ok=True)
 
-# TELEGRAM SETTINGS
 @app.route("/admin/api/telegram/config", methods=["GET"])
 @super_admin_required
 def api_tg_config():
@@ -886,7 +879,6 @@ def api_tg_save_token():
     except Exception as e:
         return jsonify(ok=False, error=f"Verify failed: {e}"), 500
     set_setting("tg_bot_token", token)
-    # restart poller with new token
     try: requests.post(f"https://api.telegram.org/bot{token}/deleteWebhook", json={}, timeout=10)
     except Exception: pass
     return jsonify(ok=True, bot_username=bot_username)
@@ -912,9 +904,7 @@ def api_tg_save_public():
 def api_tg_install():
     token = get_bot_token()
     if not token: return jsonify(ok=False, error="Save bot token first"), 400
-    # Ensure poller is running
     start_bot_thread()
-    # Optionally try webhook if public URL set
     base = _public_base()
     webhook_ok = False
     if base.startswith("http") and "localhost" not in base and "127.0.0.1" not in base:
@@ -2220,21 +2210,20 @@ async function testBot(){
 # ----------------------------- BOOT ------------------------------
 init_db()
 
-# Pre-seed the bot token into the DB if empty (so the poller always has one)
 if not get_setting("tg_bot_token"):
     set_setting("tg_bot_token", HARDCODED_BOT_TOKEN)
 
-# Start the 24/7 polling bot thread
 start_bot_thread()
 
 if __name__ == "__main__":
     print("=" * 70)
-    print("  SHAYAN_EXPLORER · OSINT API CONTROL CENTER v5")
+    print("  SHAYAN_EXPLORER · OSINT API CONTROL CENTER v6")
     print(f"  DB      : {DB_PATH}")
     print("  URL     : http://127.0.0.1:5000")
     print(f"  Admin   : {ADMIN_USER} / {ADMIN_PASS}")
     print(f"  Contact : @{TELEGRAM_CONTACT}")
     print(f"  Bot     : {'polling 24/7 ON' if get_bot_token() else 'NO TOKEN'}")
-    print(f"  Music   : {MUSIC_API_BASE}/search?song=...")
+    print(f"  Upstream: {UPSTREAM_BASE}")
+    print(f"  Tools   : {len(TOOLS)} endpoints")
     print("=" * 70)
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
