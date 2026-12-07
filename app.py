@@ -1,9 +1,9 @@
 # ============================================================
-#  SHAYAN_EXPLORER · OSINT API CONTROL CENTER (v4)
-#  Fixes: expiry, contact info, premium UI, loading states
+#  SHAYAN_EXPLORER · OSINT API CONTROL CENTER (v5)
+#  + Music API + Enhanced Telegram Bot (24/7 polling)
 # ============================================================
 
-import os, sqlite3, secrets, requests
+import os, sqlite3, secrets, requests, threading, time, re
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -35,6 +35,12 @@ BRAND = os.environ.get("BRAND", "SHAYAN_EXPLORER")
 # 🔴 YOUR TELEGRAM — CHANGE THIS to your real username (without @)
 TELEGRAM_CONTACT = os.environ.get("TELEGRAM_CONTACT", "asgardx5").strip().lstrip("@")
 TELEGRAM_URL = f"https://t.me/{TELEGRAM_CONTACT}"
+
+# 🔴 HARDCODED BOT TOKEN (as requested) — still overridable via env/DB
+HARDCODED_BOT_TOKEN = "9017352035:AAE7cyFPnM0N30zQHv7DC4O5pBnD-1XJ1Lo"
+
+# Music API (new)
+MUSIC_API_BASE = os.environ.get("MUSIC_API_BASE", "https://music-downoader-api.froxtdevil.workers.dev").rstrip("/")
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
@@ -70,6 +76,7 @@ TOOLS = [
     {"id": "tg",          "label": "Telegram Username",   "params": ["info"],            "path": "tg"},
     {"id": "tgidinfo",    "label": "Telegram ID → Num",   "params": ["id"],              "path": "tgidinfo"},
     {"id": "numleak",     "label": "Number Leak Check",   "params": ["num"],             "path": "numleak"},
+    {"id": "music",       "label": "Music Downloader",    "params": ["song"],            "path": "__MUSIC__"},
 ]
 TOOL_MAP = {t["id"]: t for t in TOOLS}
 
@@ -120,13 +127,15 @@ def init_db():
             username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
             name TEXT DEFAULT '', created_at TEXT NOT NULL,
             status TEXT DEFAULT 'active', created_by TEXT DEFAULT 'telegram',
-            last_login TEXT
+            last_login TEXT, expires_at TEXT
         );
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
         CREATE INDEX IF NOT EXISTS idx_logs_key ON logs(key);
         CREATE INDEX IF NOT EXISTS idx_logs_ts  ON logs(ts);
         """)
         try: c.execute("ALTER TABLE api_keys ADD COLUMN by_name TEXT DEFAULT ''")
+        except sqlite3.OperationalError: pass
+        try: c.execute("ALTER TABLE members ADD COLUMN expires_at TEXT")
         except sqlite3.OperationalError: pass
         c.commit()
     finally: c.close()
@@ -161,7 +170,6 @@ def ms_to_iso(ms):
         return None
 
 def humanize_expiry(exp):
-    """Return friendly time-to-expiry string."""
     if not exp: return "never"
     delta = (exp - now_utc()).total_seconds()
     if delta <= 0:
@@ -176,6 +184,21 @@ def humanize_expiry(exp):
     if secs < 86400: return f"in {secs//3600}h"
     return f"in {secs//86400}d"
 
+# ⭐ Parse duration string like "1s", "30m", "2h", "7d", "1y" → timedelta
+def parse_duration(s):
+    if not s: return None
+    s = str(s).strip().lower()
+    m = re.fullmatch(r"(\d+)\s*([smhdwy])", s)
+    if not m: return None
+    n = int(m.group(1)); unit = m.group(2)
+    if unit == 's': return timedelta(seconds=n)
+    if unit == 'm': return timedelta(minutes=n)
+    if unit == 'h': return timedelta(hours=n)
+    if unit == 'd': return timedelta(days=n)
+    if unit == 'w': return timedelta(weeks=n)
+    if unit == 'y': return timedelta(days=365 * n)
+    return None
+
 # ----------------------------- SETTINGS --------------------------
 def get_setting(key, default=''):
     row = db_one("SELECT value FROM settings WHERE key = ?", (key,))
@@ -185,7 +208,9 @@ def set_setting(key, value):
     db_write("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
              (key, value if value is not None else ''))
 
-def get_bot_token():   return get_setting("tg_bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+def get_bot_token():
+    # Priority: DB setting → env → hardcoded token
+    return get_setting("tg_bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", "") or HARDCODED_BOT_TOKEN
 def get_bot_chat():    return get_setting("tg_chat_id") or os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "")
 def get_bot_secret():  return get_setting("tg_webhook_secret") or os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
 def get_public_url():  return get_setting("public_base_url") or os.environ.get("PUBLIC_BASE_URL", "")
@@ -226,65 +251,38 @@ def key_state(row):
     return row
 
 def _err_response(kind, title, message, advice, status_code):
-    """Build a beautiful emoji error response with contact info."""
     return jsonify(
-        ok=False,
-        error=kind,
-        title=title,
-        message=message,
-        advice=advice,
-        contact=f"@{TELEGRAM_CONTACT}",
-        contact_url=TELEGRAM_URL,
-        buy_url=TELEGRAM_URL,
-        brand=BRAND,
+        ok=False, error=kind, title=title, message=message, advice=advice,
+        contact=f"@{TELEGRAM_CONTACT}", contact_url=TELEGRAM_URL,
+        buy_url=TELEGRAM_URL, brand=BRAND,
     ), status_code
 
 def check_key(key, tool_id):
     row = db_one("SELECT * FROM api_keys WHERE key = ?", (key,))
     if not row:
-        return None, _err_response(
-            "invalid",
-            "❌ Invalid API Key",
+        return None, _err_response("invalid", "❌ Invalid API Key",
             "The API key you provided does not exist in our database.",
-            f"💎 Need a valid key? DM @{TELEGRAM_CONTACT} to buy instantly!",
-            401
-        )
+            f"💎 Need a valid key? DM @{TELEGRAM_CONTACT} to buy instantly!", 401)
     if row["status"] != "active":
-        return None, _err_response(
-            "suspended",
-            "🚫 API Key Suspended",
+        return None, _err_response("suspended", "🚫 API Key Suspended",
             "This API key has been suspended by the administrator.",
-            f"📩 Contact @{TELEGRAM_CONTACT} to resolve or renew.",
-            403
-        )
+            f"📩 Contact @{TELEGRAM_CONTACT} to resolve or renew.", 403)
     exp = parse_iso(row["expires_at"])
     if exp and now_utc() >= exp:
         exp_str = exp.strftime("%d %b %Y · %H:%M UTC")
-        return None, _err_response(
-            "expired",
-            "⛔ API Key Expired",
+        return None, _err_response("expired", "⛔ API Key Expired",
             f"Your key expired on {exp_str}.",
-            f"💎 Buy a fresh key now! DM @{TELEGRAM_CONTACT}",
-            403
-        )
+            f"💎 Buy a fresh key now! DM @{TELEGRAM_CONTACT}", 403)
     allowed = (row["tools"] or "all").split(",")
     if "all" not in allowed and tool_id not in allowed:
-        return None, _err_response(
-            "forbidden",
-            "🔒 Tool Not Allowed",
+        return None, _err_response("forbidden", "🔒 Tool Not Allowed",
             f"Your key is not authorised for the '{tool_id}' endpoint.",
-            f"💎 Upgrade your plan · DM @{TELEGRAM_CONTACT}",
-            403
-        )
+            f"💎 Upgrade your plan · DM @{TELEGRAM_CONTACT}", 403)
     lim = int(row["req_limit"] or 0)
     if lim > 0 and int(row["req_count"] or 0) >= lim:
-        return None, _err_response(
-            "limit",
-            "📊 Request Limit Reached",
+        return None, _err_response("limit", "📊 Request Limit Reached",
             f"You've used {row['req_count']}/{lim} allowed requests.",
-            f"💎 Buy more requests · DM @{TELEGRAM_CONTACT}",
-            429
-        )
+            f"💎 Buy more requests · DM @{TELEGRAM_CONTACT}", 429)
     return row, None
 
 def log_request(key, name, tool, query, status):
@@ -294,27 +292,83 @@ def log_request(key, name, tool, query, status):
               status, iso(now_utc())))
 
 # ============================================================
-#                  TELEGRAM BOT · MEMBERS
+#          TELEGRAM BOT (24/7 polling + commands)
 # ============================================================
-TG_STATE = {}
+TG_STATE = {}  # per-chat state for multi-step wizard
+TG_OFFSET = 0
 
 def _tg_api(method, **params):
     token = get_bot_token()
     if not token: return None
     try:
-        r = requests.post(f"https://api.telegram.org/bot{token}/{method}", json=params, timeout=15)
+        r = requests.post(f"https://api.telegram.org/bot{token}/{method}", json=params, timeout=20)
         return r.json()
-    except Exception: return None
+    except Exception:
+        return None
 
-def _tg_send(chat_id, text):
-    return _tg_api("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML")
+def _tg_send(chat_id, text, reply_markup=None):
+    params = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+              "disable_web_page_preview": True}
+    if reply_markup: params["reply_markup"] = reply_markup
+    return _tg_api("sendMessage", **params)
 
 def _gen_password(n=12):
     alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
     return ''.join(secrets.choice(alphabet) for _ in range(n))
 
 def _public_base():
-    return (get_public_url() or request.host_url).rstrip("/")
+    return (get_public_url() or "http://localhost:5000").rstrip("/")
+
+def _fmt_duration(td):
+    if not td: return "never"
+    total = int(td.total_seconds())
+    days = total // 86400
+    hours = (total % 86400) // 3600
+    mins = (total % 3600) // 60
+    parts = []
+    if days: parts.append(f"{days}d")
+    if hours: parts.append(f"{hours}h")
+    if mins and not days: parts.append(f"{mins}m")
+    return " ".join(parts) or f"{total}s"
+
+def _create_member(username, password, duration_str):
+    """Returns (ok, message)"""
+    username = (username or "").strip()
+    if len(username) < 3 or len(username) > 30 or not all(c.isalnum() or c in "-_." for c in username):
+        return False, "❌ Invalid username. Use 3-30 chars: letters/numbers/-/_/."
+    if db_one("SELECT id FROM members WHERE username = ?", (username,)):
+        return False, f"❌ Username <code>{username}</code> already exists."
+    td = parse_duration(duration_str)
+    if not td:
+        return False, "❌ Invalid duration. Use e.g. <code>1s</code>, <code>30m</code>, <code>2h</code>, <code>7d</code>, <code>1y</code>."
+    expires_at = iso(now_utc() + td)
+    # If password empty → generate random
+    if not password:
+        password = _gen_password(12)
+    db_write("INSERT INTO members(username,password_hash,name,created_at,status,created_by,expires_at) VALUES(?,?,?,?,?,?,?)",
+             (username, generate_password_hash(password), username, iso(now_utc()),
+              "active", "telegram", expires_at))
+    base = _public_base()
+    text = (
+        "✅ <b>Member Created!</b>\n\n"
+        f"👤 <b>Username:</b>\n<code>{username}</code>\n\n"
+        f"🔑 <b>Password:</b>\n<code>{password}</code>\n\n"
+        f"⏱ <b>Duration:</b> {_fmt_duration(td)}\n"
+        f"📅 <b>Expires:</b> {parse_iso(expires_at).strftime('%d %b %Y · %H:%M UTC')}\n\n"
+        f"🌐 <b>Login URL:</b>\n<code>{base}/admin/login</code>\n\n"
+        "<i>Tap any code block to copy.</i>"
+    )
+    _tg_send_to_admin(text)
+    return True, text
+
+def _tg_send_to_admin(text, exclude_chat=None):
+    """Send a message to the admin chat + reply to caller if different."""
+    chat = get_bot_chat().strip()
+    if chat:
+        _tg_send(chat, text)
+
+def _tg_reply(chat_id, text):
+    return _tg_send(chat_id, text)
 
 def tg_handle_update(update):
     msg = update.get("message") or update.get("edited_message")
@@ -326,80 +380,132 @@ def tg_handle_update(update):
 
     allowed_chat = get_bot_chat().strip()
     if allowed_chat and str(chat_id) != allowed_chat:
-        _tg_send(chat_id, "⛔ <b>Unauthorized.</b>\nOnly the configured admin can use this bot.")
+        _tg_reply(chat_id, "⛔ <b>Unauthorized.</b>\nOnly the configured admin can use this bot.")
         return
 
     low = text.lower()
     if "@" in low: low = low.split("@")[0]
 
+    # ---------- /start /help ----------
     if low in ("/start", "/help"):
-        _tg_send(chat_id,
+        _tg_reply(chat_id,
             "🤖 <b>SHAYAN_EXPLORER · Member Bot</b>\n\n"
             "<b>Commands:</b>\n"
-            "/generatekey — create member login\n"
-            "/listmembers — show latest members\n"
-            "/cancel — cancel current flow\n\n"
+            "<code>/generate_key [password] [username] [time]</code>\n"
+            "  → one-line creation\n"
+            "<code>/generatekey</code>\n"
+            "  → step-by-step wizard\n"
+            "<code>/listmembers</code> — show latest members\n"
+            "<code>/cancel</code> — cancel current flow\n\n"
+            "<b>Time formats:</b> <code>30s</code> <code>5m</code> <code>2h</code> <code>7d</code> <code>1y</code>\n\n"
+            "<b>Examples:</b>\n"
+            "<code>/generate_key vernex@16vx john 1d</code>\n"
+            "<code>/generate_key vernex@16vx alice 2h</code>\n\n"
             "<i>Creates login credentials for your website members.</i>")
         return
 
     if low == "/cancel":
         TG_STATE.pop(chat_id, None)
-        _tg_send(chat_id, "❌ Cancelled.")
+        _tg_reply(chat_id, "❌ Cancelled.")
         return
 
     if low == "/listmembers":
-        rows = db_fetch("SELECT username,name,status,created_at FROM members ORDER BY id DESC LIMIT 10")
+        rows = db_fetch("SELECT username,name,status,created_at,expires_at FROM members ORDER BY id DESC LIMIT 10")
         if not rows:
-            _tg_send(chat_id, "No members yet. Send /generatekey")
+            _tg_reply(chat_id, "No members yet. Send /generatekey")
             return
         lines = ["<b>Last 10 members:</b>\n"]
         for r in rows:
-            lines.append(f"• <code>{r['username']}</code> · {r['name'] or '—'} · {r['status']}")
-        _tg_send(chat_id, "\n".join(lines))
+            exp = parse_iso(r["expires_at"])
+            exp_s = exp.strftime("%d %b %Y") if exp else "never"
+            lines.append(f"• <code>{r['username']}</code> · {r['status']} · exp {exp_s}")
+        _tg_reply(chat_id, "\n".join(lines))
         return
 
+    # ---------- One-line: /generate_key [password] [username] [time] ----------
+    if low.startswith("/generate_key"):
+        parts = text.split()
+        # /generate_key pw user time  → parts[1], [2], [3]
+        if len(parts) < 4:
+            _tg_reply(chat_id,
+                "❗ <b>Usage:</b> <code>/generate_key [password] [username] [time]</code>\n\n"
+                "Example:\n"
+                "<code>/generate_key vernex@16vx john 1d</code>\n\n"
+                "Time: <code>1s</code> <code>5m</code> <code>2h</code> <code>7d</code> <code>1y</code>")
+            return
+        password = parts[1]
+        username = parts[2]
+        duration = parts[3]
+        if password != ADMIN_PASS:
+            _tg_reply(chat_id, "❌ <b>Wrong admin password.</b>")
+            return
+        if not parse_duration(duration):
+            _tg_reply(chat_id, "❌ Invalid duration. Use <code>1s</code> <code>30m</code> <code>2h</code> <code>7d</code> <code>1y</code>.")
+            return
+        ok, message = _create_member(username, "", duration)
+        if not ok:
+            _tg_reply(chat_id, message); return
+        _tg_reply(chat_id, message)
+        return
+
+    # ---------- Step-by-step wizard: /generatekey ----------
     if low in ("/generatekey", "/generate"):
         TG_STATE[chat_id] = {"step": "password", "data": {}}
-        _tg_send(chat_id, "🔐 <b>Step 1/2 · Admin Password</b>\n\nSend your <b>admin password</b>:")
+        _tg_reply(chat_id,
+            "🔐 <b>Step 1/3 · Admin Password</b>\n\n"
+            "Send your <b>admin password</b>:\n"
+            "(or send /cancel)")
         return
 
     state = TG_STATE.get(chat_id)
     if not state:
-        _tg_send(chat_id, "Unknown command. Send /help")
+        _tg_reply(chat_id, "Unknown command. Send /help")
         return
 
+    # ---------- Wizard step 1: password ----------
     if state["step"] == "password":
         if text != ADMIN_PASS:
             TG_STATE.pop(chat_id, None)
-            _tg_send(chat_id, "❌ <b>Wrong password.</b>\nStart again with /generatekey")
+            _tg_reply(chat_id, "❌ <b>Wrong password.</b>\nStart again with /generatekey")
             return
         state["step"] = "username"
-        _tg_send(chat_id, "✅ <b>Password accepted.</b>\n\n📝 <b>Step 2/2 · Username</b>\n\nSend the <b>username</b> for the new member\n(letters, numbers, dot, dash, underscore only):")
+        _tg_reply(chat_id,
+            "✅ <b>Password accepted.</b>\n\n"
+            "📝 <b>Step 2/3 · Username</b>\n\n"
+            "Send the <b>username</b> for the new member\n"
+            "(letters, numbers, dot, dash, underscore only):")
         return
 
+    # ---------- Wizard step 2: username ----------
     if state["step"] == "username":
         username = text.strip()
-        if len(username) < 4 or len(username) > 30 or not all(c.isalnum() or c in "-_." for c in username):
-            _tg_send(chat_id, "❌ Invalid username. Use 4-30 chars: letters/numbers/-/_/.\nTry again:")
+        if len(username) < 3 or len(username) > 30 or not all(c.isalnum() or c in "-_." for c in username):
+            _tg_reply(chat_id, "❌ Invalid username. Use 3-30 chars: letters/numbers/-/_/.\nTry again:")
             return
         if db_one("SELECT id FROM members WHERE username = ?", (username,)):
-            _tg_send(chat_id, f"❌ Username <code>{username}</code> already exists.\nSend a different one:")
+            _tg_reply(chat_id, f"❌ Username <code>{username}</code> already exists.\nSend a different one:")
             return
-        password = _gen_password(12)
-        db_write("INSERT INTO members(username,password_hash,name,created_at,status,created_by) VALUES(?,?,?,?,?,?)",
-                 (username, generate_password_hash(password), username, iso(now_utc()), "active", "telegram"))
+        state["data"]["username"] = username
+        state["step"] = "duration"
+        _tg_reply(chat_id,
+            "✅ <b>Username saved.</b>\n\n"
+            "⏱ <b>Step 3/3 · Duration</b>\n\n"
+            "Send how long this login should stay valid:\n"
+            "<code>1s</code> · <code>30m</code> · <code>2h</code> · <code>7d</code> · <code>1y</code>")
+        return
+
+    # ---------- Wizard step 3: duration ----------
+    if state["step"] == "duration":
+        td = parse_duration(text.strip())
+        if not td:
+            _tg_reply(chat_id, "❌ Invalid duration. Use <code>1s</code> <code>30m</code> <code>2h</code> <code>7d</code> <code>1y</code>.\nTry again:")
+            return
+        username = state["data"]["username"]
         TG_STATE.pop(chat_id, None)
-        base = _public_base()
-        _tg_send(chat_id,
-            "✅ <b>Member Created!</b>\n\n"
-            "👤 <b>Username:</b>\n"
-            f"<code>{username}</code>\n\n"
-            "🔑 <b>Password:</b>\n"
-            f"<code>{password}</code>\n\n"
-            "🌐 <b>Login URL:</b>\n"
-            f"<code>{base}/admin/login</code>\n\n"
-            "📅 " + now_utc().strftime("%d %b %Y · %H:%M UTC") + "\n\n"
-            "<i>Tap any code block to copy.</i>")
+        ok, message = _create_member(username, "", text.strip())
+        if not ok:
+            _tg_reply(chat_id, message); return
+        _tg_reply(chat_id, message)
         return
 
 @app.route("/telegram/webhook", methods=["POST"])
@@ -410,6 +516,46 @@ def telegram_webhook():
     try: tg_handle_update(request.get_json(silent=True) or {})
     except Exception: pass
     return ("ok", 200)
+
+# ---------- 24/7 POLLING THREAD ----------
+def _bot_poller():
+    """Long-polling loop so the bot runs without a public webhook URL."""
+    global TG_OFFSET
+    time.sleep(3)  # give the server a moment to boot
+    token = get_bot_token()
+    if not token:
+        print("[bot] No token — poller not started.")
+        return
+    # Remove any stale webhook so polling works
+    try:
+        requests.post(f"https://api.telegram.org/bot{token}/deleteWebhook",
+                      json={"drop_pending_updates": False}, timeout=10)
+    except Exception: pass
+    print(f"[bot] Polling started for token ...{token[-8:]}")
+    while True:
+        try:
+            r = requests.get(
+                f"https://api.telegram.org/bot{token}/getUpdates",
+                params={"offset": TG_OFFSET, "timeout": 25, "allowed_updates": '["message"]'},
+                timeout=35
+            )
+            data = r.json()
+            if not data.get("ok"):
+                print(f"[bot] getUpdates error: {data.get('description')}")
+                time.sleep(5); continue
+            for upd in data.get("result", []):
+                TG_OFFSET = max(TG_OFFSET, upd.get("update_id", 0) + 1)
+                try: tg_handle_update(upd)
+                except Exception as e: print(f"[bot] handle error: {e}")
+        except requests.Timeout:
+            continue
+        except Exception as e:
+            print(f"[bot] loop error: {e}")
+            time.sleep(5)
+
+def start_bot_thread():
+    t = threading.Thread(target=_bot_poller, daemon=True, name="tg-poller")
+    t.start()
 
 # ----------------------------- PROXY API -------------------------
 @app.route("/api/<tool_id>", methods=["GET"])
@@ -434,6 +580,27 @@ def proxy(tool_id):
         if not v: return jsonify(ok=False, error=f"Missing parameter '{p}'"), 400
         params[p] = v
 
+    # ---------- Special: Music API (no upstream key needed) ----------
+    if t["path"] == "__MUSIC__":
+        try:
+            up = requests.get(f"{MUSIC_API_BASE}/search", params={"song": params["song"]}, timeout=45)
+        except requests.Timeout:
+            log_request(user_key, row["name"], tool_id, str(params), "TIMEOUT")
+            return jsonify(ok=False, error="Music API timeout"), 504
+        except Exception as e:
+            log_request(user_key, row["name"], tool_id, str(params), "ERROR")
+            return jsonify(ok=False, error=f"Music API error: {e}"), 502
+        try:
+            data = up.json()
+        except Exception:
+            data = {"ok": True, "raw": up.text}
+        data["by"] = row.get("by_name") or "SHAYAN_EXPLORER"
+        db_write("UPDATE api_keys SET req_count = req_count + 1, last_used = ? WHERE id = ?",
+                 (iso(now_utc()), row["id"]))
+        log_request(user_key, row["name"], tool_id, str(params), "OK")
+        return jsonify(data), up.status_code
+
+    # ---------- Normal OSINT proxy ----------
     payload = dict(params); payload["key"] = UPSTREAM_KEY
     try:
         up = requests.get(f"{UPSTREAM_BASE}/{t['path']}", params=payload, timeout=45)
@@ -470,7 +637,8 @@ def root(): return redirect("/admin")
 @app.route("/health")
 def health():
     return jsonify(ok=True, brand=BRAND, time=iso(now_utc()), db=DB_PATH,
-                   telegram=bool(get_bot_token()), contact=TELEGRAM_CONTACT)
+                   telegram=bool(get_bot_token()), contact=TELEGRAM_CONTACT,
+                   music_api=True, bot_polling=True)
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
@@ -484,6 +652,12 @@ def admin_login():
         if not ok_admin:
             member_row = db_one("SELECT * FROM members WHERE username = ? AND status = 'active'", (u,))
             if member_row and check_password_hash(member_row["password_hash"], p):
+                # check member expiry
+                mexp = parse_iso(member_row.get("expires_at"))
+                if mexp and now_utc() >= mexp:
+                    if wants_json: return jsonify(ok=False, error="Member login expired"), 401
+                    return Response(LOGIN_HTML.replace("__ERR__", "Member login expired"),
+                                    401, content_type="text/html")
                 ok_member = True
         if ok_admin or ok_member:
             session["admin"] = True; session["username"] = u
@@ -657,7 +831,6 @@ def api_logs():
     sql += " ORDER BY id DESC LIMIT ?"; args.append(limit)
     return jsonify(ok=True, logs=db_fetch(sql, tuple(args)))
 
-# Debug endpoint — verify expiry works
 @app.route("/admin/api/debug/key/<key>", methods=["GET"])
 @super_admin_required
 def debug_key(key):
@@ -680,7 +853,7 @@ def debug_key(key):
 @super_admin_required
 def api_members():
     q = (request.args.get("q") or "").strip().lower()
-    rows = db_fetch("SELECT id,username,name,status,created_at,created_by,last_login FROM members ORDER BY id DESC")
+    rows = db_fetch("SELECT id,username,name,status,created_at,created_by,last_login,expires_at FROM members ORDER BY id DESC")
     if q:
         rows = [r for r in rows if q in (r["username"] or "").lower() or q in (r["name"] or "").lower()]
     return jsonify(ok=True, members=rows)
@@ -713,6 +886,9 @@ def api_tg_save_token():
     except Exception as e:
         return jsonify(ok=False, error=f"Verify failed: {e}"), 500
     set_setting("tg_bot_token", token)
+    # restart poller with new token
+    try: requests.post(f"https://api.telegram.org/bot{token}/deleteWebhook", json={}, timeout=10)
+    except Exception: pass
     return jsonify(ok=True, bot_username=bot_username)
 
 @app.route("/admin/api/telegram/save-chat", methods=["POST"])
@@ -736,27 +912,28 @@ def api_tg_save_public():
 def api_tg_install():
     token = get_bot_token()
     if not token: return jsonify(ok=False, error="Save bot token first"), 400
+    # Ensure poller is running
+    start_bot_thread()
+    # Optionally try webhook if public URL set
     base = _public_base()
-    if not base.startswith("http"):
-        return jsonify(ok=False, error="Set PUBLIC_BASE_URL first"), 400
-    webhook_url = base + "/telegram/webhook"
-    secret = get_bot_secret()
-    if not secret:
-        secret = secrets.token_hex(16); set_setting("tg_webhook_secret", secret)
-    payload = {"url": webhook_url, "allowed_updates": ["message"], "secret_token": secret}
-    try:
-        r = requests.post(f"https://api.telegram.org/bot{token}/setWebhook", json=payload, timeout=15)
-        res = r.json()
-    except Exception as e:
-        return jsonify(ok=False, error=f"Failed: {e}"), 500
-    if not res.get("ok"):
-        return jsonify(ok=False, error=res.get("description", "Failed")), 400
+    webhook_ok = False
+    if base.startswith("http") and "localhost" not in base and "127.0.0.1" not in base:
+        webhook_url = base + "/telegram/webhook"
+        secret = get_bot_secret() or secrets.token_hex(16)
+        set_setting("tg_webhook_secret", secret)
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{token}/setWebhook",
+                              json={"url": webhook_url, "allowed_updates": ["message"],
+                                    "secret_token": secret}, timeout=15)
+            webhook_ok = r.json().get("ok", False)
+        except Exception: pass
     test_ok = False
     if get_bot_chat():
         test_ok = bool(_tg_send(get_bot_chat(),
-            "✅ <b>Bot installed successfully!</b>\n\n"
-            "Send /generatekey to create a member login."))
-    return jsonify(ok=True, webhook=webhook_url, test_sent=test_ok)
+            "✅ <b>Bot is running 24/7!</b>\n\n"
+            "Send /generate_key vernex@16vx john 1d\n"
+            "or /generatekey for the step-by-step wizard."))
+    return jsonify(ok=True, polling=True, webhook=webhook_ok, test_sent=test_ok)
 
 @app.route("/admin/api/telegram/status", methods=["GET"])
 @super_admin_required
@@ -774,7 +951,7 @@ def api_tg_status():
 def api_tg_test():
     chat_id = get_bot_chat()
     if not chat_id: return jsonify(ok=False, error="Save Chat ID first"), 400
-    res = _tg_send(chat_id, "🧪 <b>Test</b>\nBot connected. Send /generatekey to create a member.")
+    res = _tg_send(chat_id, "🧪 <b>Test</b>\nBot connected. Send /generate_key vernex@16vx john 1d")
     if res and res.get("ok"): return jsonify(ok=True)
     return jsonify(ok=False, error=(res or {}).get("description", "Failed")), 400
 
@@ -846,7 +1023,6 @@ button:hover::before{transform:translateX(100%)}
 .foot{margin-top:24px;text-align:center;font-size:10px;letter-spacing:2px;color:var(--mut);font-weight:600}
 .foot b{color:var(--cyan);font-weight:800}
 
-/* hacker overlay */
 #hacker{display:none;position:fixed;inset:0;background:rgba(0,4,2,.98);z-index:9999;
   font-family:'JetBrains Mono',monospace;color:#0f0;padding:40px;font-size:14px;
   text-shadow:0 0 8px #0f0;overflow:hidden}
@@ -897,17 +1073,12 @@ button:hover::before{transform:translateX(100%)}
 </div>
 
 <script>
-/* ---------- Particle background ---------- */
 (function(){
   const c = document.getElementById('bg'), ctx = c.getContext('2d');
   let W, H, parts = [];
   function resize(){ W = c.width = innerWidth; H = c.height = innerHeight; }
   resize(); addEventListener('resize', resize);
-  for(let i=0;i<40;i++) parts.push({
-    x: Math.random()*W, y: Math.random()*H,
-    vx: (Math.random()-.5)*.3, vy: (Math.random()-.5)*.3,
-    r: Math.random()*1.4+.4
-  });
+  for(let i=0;i<40;i++) parts.push({x:Math.random()*W,y:Math.random()*H,vx:(Math.random()-.5)*.3,vy:(Math.random()-.5)*.3,r:Math.random()*1.4+.4});
   function tick(){
     ctx.clearRect(0,0,W,H);
     for(const p of parts){
@@ -932,16 +1103,12 @@ button:hover::before{transform:translateX(100%)}
   tick();
 })();
 
-/* ---------- Snowfall ---------- */
 (function(){
   const c = document.getElementById('snow'), ctx = c.getContext('2d');
   let W, H;
   function resize(){ W = c.width = innerWidth; H = c.height = innerHeight; }
   resize(); addEventListener('resize', resize);
-  const flakes = Array.from({length:60}, () => ({
-    x: Math.random()*W, y: Math.random()*H, r: Math.random()*2.2+.3,
-    dx: Math.random()*.4-.2, dy: Math.random()*.35+.15, o: Math.random()*.55+.2
-  }));
+  const flakes = Array.from({length:60}, () => ({x:Math.random()*W,y:Math.random()*H,r:Math.random()*2.2+.3,dx:Math.random()*.4-.2,dy:Math.random()*.35+.15,o:Math.random()*.55+.2}));
   function tick(){
     ctx.clearRect(0,0,W,H);
     for(const f of flakes){
@@ -957,31 +1124,24 @@ button:hover::before{transform:translateX(100%)}
   tick();
 })();
 
-/* ---------- Login flow ---------- */
 function startHacking(e){
   e.preventDefault();
   const username = document.getElementById('uName').value.trim();
   const password = document.getElementById('pWord').value;
   if(!username || !password) return;
-
   const errBox = document.getElementById('errBox');
   errBox.style.display = 'none';
-
-  // Fire request in parallel
   const loginPromise = fetch('/admin/login', {
     method: 'POST',
     headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
     body: JSON.stringify({username, password})
   }).then(r => r.json()).catch(() => ({ok:false, error:'Network error'}));
-
-  // Show hacker overlay
   const hacker = document.getElementById('hacker');
   const textDiv = document.getElementById('hacker-text');
   const pbar = document.getElementById('pbar');
   textDiv.innerHTML = '';
   pbar.style.width = '0%';
   hacker.classList.add('show');
-
   const lines = [
     {t: "> [BOOT] Initializing SHAYAN_EXPLORER OSINT Engine...", c: ''},
     {t: "> [SYS]  Loading modules......................... OK", c: 'ok'},
@@ -1021,7 +1181,6 @@ function startHacking(e){
 </script>
 </body>
 </html>"""
-LOGIN_HTML = LOGIN_HTML.replace("__ERRBLOCK__", "")
 
 # ============================================================
 #                       DASHBOARD PAGE
@@ -1057,7 +1216,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
 
 .app{position:relative;z-index:2;display:flex;min-height:100vh}
 
-/* Sidebar */
 .sidebar{width:250px;flex:0 0 250px;padding:20px 14px;display:flex;flex-direction:column;gap:6px;
   background:linear-gradient(180deg,rgba(8,16,30,.95),rgba(4,9,18,.92));
   border-right:1px solid var(--line);position:sticky;top:0;height:100vh;overflow-y:auto;
@@ -1107,7 +1265,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
 .view.active{display:block}
 @keyframes fadeIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
 
-/* Cards */
 .grid{display:grid;gap:16px}
 .g4{grid-template-columns:repeat(4,1fr)}
 .g3{grid-template-columns:repeat(3,1fr)}
@@ -1127,7 +1284,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
   background-clip:text;color:transparent;line-height:1.1}
 .card .sub{font-size:11px;color:var(--mut);margin-top:8px;font-weight:500}
 
-/* Panel */
 .panel{background:linear-gradient(160deg,rgba(11,20,36,.92),rgba(5,10,20,.9));
   border:1px solid var(--line);border-radius:var(--r);padding:20px;margin-top:20px;
   box-shadow:0 20px 50px -34px rgba(0,229,255,.6)}
@@ -1135,7 +1291,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
 .panel-head h2{margin:0;font-size:12px;letter-spacing:2.2px;font-weight:800;color:#eaf6ff}
 .panel-head .spacer{flex:1}
 
-/* Buttons */
 .btn{padding:10px 18px;border-radius:11px;border:1px solid rgba(0,229,255,.35);
   background:linear-gradient(135deg,rgba(0,229,255,.2),rgba(59,130,246,.16));
   color:#eaffff;font-size:12px;font-weight:700;letter-spacing:1.1px;cursor:pointer;
@@ -1154,7 +1309,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
   animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 
-/* Inputs */
 input,select,textarea{width:100%;padding:11px 13px;border-radius:11px;
   background:rgba(2,8,16,.9);border:1px solid rgba(0,229,255,.18);color:var(--txt);
   font-size:13px;outline:none;font-family:inherit;transition:.18s}
@@ -1164,7 +1318,6 @@ input:focus,select:focus,textarea:focus{border-color:var(--cyan);
 label.fl{display:block;font-size:10px;letter-spacing:1.6px;color:var(--mut);
   margin:14px 0 6px;text-transform:uppercase;font-weight:700}
 
-/* Table */
 .tbl-wrap{overflow-x:auto;border-radius:12px;border:1px solid rgba(0,229,255,.1)}
 table{width:100%;border-collapse:collapse;font-size:12.3px;min-width:760px}
 th{text-align:left;padding:12px;font-size:9.6px;letter-spacing:1.7px;color:var(--mut);
@@ -1175,7 +1328,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
 .mono{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:11.4px;color:#9de8ff;
   word-break:break-all;font-weight:500}
 
-/* Badges */
 .badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:9.5px;
   letter-spacing:1.1px;font-weight:800;text-transform:uppercase}
 .b-active{background:rgba(34,224,138,.14);color:var(--green);border:1px solid rgba(34,224,138,.35)}
@@ -1186,12 +1338,10 @@ tr:hover td{background:rgba(0,229,255,.04)}
 @keyframes pulseBadge{0%,100%{box-shadow:0 0 0 0 rgba(255,176,32,.5)}50%{box-shadow:0 0 0 4px rgba(255,176,32,0)}}
 .acts{display:flex;gap:6px;flex-wrap:wrap}
 
-/* Skeleton loader */
 .skel{background:linear-gradient(90deg,rgba(0,229,255,.05) 25%,rgba(0,229,255,.13) 50%,rgba(0,229,255,.05) 75%);
   background-size:200% 100%;animation:shimmer 1.4s infinite;border-radius:6px;height:14px}
 @keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 
-/* Modal */
 .modal{position:fixed;inset:0;z-index:200;display:none;align-items:center;
   justify-content:center;padding:18px;background:rgba(2,6,14,.85);backdrop-filter:blur(7px)}
 .modal.show{display:flex}
@@ -1212,7 +1362,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
 .tool-item input{width:15px;height:15px;accent-color:#00e5ff;cursor:pointer;flex:0 0 15px}
 .quick{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 
-/* Chart */
 .chart{display:flex;align-items:flex-end;gap:7px;height:170px;padding:14px;
   border-radius:14px;background:rgba(2,8,16,.6);border:1px solid rgba(0,229,255,.1)}
 .bar{flex:1;border-radius:6px 6px 3px 3px;min-height:4px;position:relative;
@@ -1222,7 +1371,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
 .bar span{position:absolute;bottom:-19px;left:0;right:0;text-align:center;
   font-size:8.4px;color:var(--mut);font-weight:700}
 
-/* Toasts */
 #toasts{position:fixed;top:16px;right:16px;z-index:999;display:flex;
   flex-direction:column;gap:9px;max-width:340px}
 .toast{padding:13px 18px;border-radius:13px;font-size:12.5px;font-weight:600;
@@ -1247,7 +1395,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
 .doc-item .u{font-family:'JetBrains Mono',monospace;font-size:11.6px;color:#8ce8ff;word-break:break-all}
 .doc-item .d{font-size:10.4px;color:var(--mut);margin-top:4px;letter-spacing:.6px;font-weight:500}
 
-/* 3-dot menu */
 .menu3-wrap{position:relative}
 .icon-btn-3dot{width:40px;height:40px;border-radius:11px;border:1px solid var(--line);
   background:rgba(0,229,255,.07);color:var(--cyan);font-size:20px;cursor:pointer;
@@ -1275,7 +1422,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
 .copy-inline:hover{background:rgba(0,229,255,.22);color:#fff}
 .copy-inline.copied{background:rgba(34,224,138,.22);border-color:rgba(34,224,138,.5);color:#a8f7d2}
 
-/* Wizard */
 .wiz-step{padding:14px 16px;border-radius:12px;background:rgba(2,8,16,.6);
   border:1px solid rgba(0,229,255,.12);margin-bottom:12px;transition:.22s}
 .wiz-step.done{border-color:rgba(34,224,138,.4);background:rgba(34,224,138,.06)}
@@ -1347,7 +1493,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
       </div>
     </header>
     <div class="content">
-      <!-- OVERVIEW -->
       <section class="view active" id="view-overview">
         <div class="grid g4">
           <div class="card"><h3>Total Keys</h3><div class="big" id="s-keys">—</div><div class="sub" id="s-keys-sub">&nbsp;</div></div>
@@ -1374,7 +1519,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
           </div>
         </div>
       </section>
-      <!-- KEYS -->
       <section class="view" id="view-keys">
         <div class="panel" style="margin-top:0">
           <div class="panel-head">
@@ -1394,7 +1538,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
           </div>
         </div>
       </section>
-      <!-- LOGS -->
       <section class="view" id="view-logs">
         <div class="panel" style="margin-top:0">
           <div class="panel-head">
@@ -1411,7 +1554,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
           </div>
         </div>
       </section>
-      <!-- REVENUE -->
       <section class="view" id="view-revenue">
         <div class="panel" style="margin-top:0">
           <div class="panel-head">
@@ -1434,7 +1576,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
           <div class="chart" id="revChart2" style="margin-top:16px"></div>
         </div>
       </section>
-      <!-- DOCS -->
       <section class="view" id="view-docs">
         <div class="panel" style="margin-top:0">
           <div class="panel-head">
@@ -1448,7 +1589,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
           <div id="docsList"></div>
         </div>
       </section>
-      <!-- MEMBERS -->
       <section class="view" id="view-members">
         <div class="panel" style="margin-top:0">
           <div class="panel-head">
@@ -1461,9 +1601,9 @@ tr:hover td{background:rgba(0,229,255,.04)}
             <table>
               <thead><tr>
                 <th>Username</th><th>Name</th><th>Status</th>
-                <th>Created</th><th>Last Login</th><th>Created By</th><th>Actions</th>
+                <th>Created</th><th>Expires</th><th>Last Login</th><th>Created By</th><th>Actions</th>
               </tr></thead>
-              <tbody id="membersBody"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+              <tbody id="membersBody"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -1472,7 +1612,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
   </div>
 </div>
 
-<!-- KEY MODAL -->
 <div class="modal" id="keyModal">
   <div class="modal-box">
     <h2 id="modalTitle">GENERATE API KEY</h2>
@@ -1513,11 +1652,10 @@ tr:hover td{background:rgba(0,229,255,.04)}
   </div>
 </div>
 
-<!-- TELEGRAM MODAL -->
 <div class="modal" id="tgModal">
   <div class="modal-box">
     <h2>🤖 CONNECT TELEGRAM BOT</h2>
-    <p class="hint">4 steps · bot creates member logins via /generatekey</p>
+    <p class="hint">Bot runs 24/7 via polling — no public URL needed!</p>
 
     <div class="wiz-step" id="wiz1">
       <div class="sh"><div class="n">1</div><div class="t">BOT TOKEN</div></div>
@@ -1525,7 +1663,7 @@ tr:hover td{background:rgba(0,229,255,.04)}
       <div style="display:flex;gap:8px;margin-top:8px">
         <button class="btn" style="flex:1" onclick="saveTgToken()">SAVE & VERIFY</button>
       </div>
-      <div class="status" id="tgTokenStatus">Get token from @BotFather</div>
+      <div class="status" id="tgTokenStatus">Get token from @BotFather (already pre-filled)</div>
     </div>
 
     <div class="wiz-step" id="wiz2">
@@ -1538,29 +1676,31 @@ tr:hover td{background:rgba(0,229,255,.04)}
     </div>
 
     <div class="wiz-step" id="wiz3">
-      <div class="sh"><div class="n">3</div><div class="t">PUBLIC URL</div></div>
+      <div class="sh"><div class="n">3</div><div class="t">PUBLIC URL (optional)</div></div>
       <input id="tgPublicInput" placeholder="https://your-app.up.railway.app">
       <div style="display:flex;gap:8px;margin-top:8px">
         <button class="btn" style="flex:1" onclick="saveTgPublic()">SAVE URL</button>
         <button class="btn ghost" onclick="autofillPublic()">USE THIS URL</button>
       </div>
-      <div class="status" id="tgPublicStatus">Your Railway public domain</div>
+      <div class="status" id="tgPublicStatus">Only needed if you use webhooks instead of polling</div>
     </div>
 
     <div class="wiz-step" id="wiz4">
-      <div class="sh"><div class="n">4</div><div class="t">INSTALL & START BOT</div></div>
+      <div class="sh"><div class="n">4</div><div class="t">START 24/7 BOT</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn green" style="flex:1;min-width:180px" onclick="installBot()">INSTALL / START BOT</button>
+        <button class="btn green" style="flex:1;min-width:180px" onclick="installBot()">START BOT (POLLING)</button>
         <button class="btn ghost" onclick="testBot()">SEND TEST</button>
       </div>
-      <div class="status" id="tgInstallStatus">After install, open Telegram & send /generatekey</div>
+      <div class="status" id="tgInstallStatus">After start, open Telegram & send /generate_key</div>
     </div>
 
     <div style="margin-top:16px;padding:12px;border-radius:12px;background:rgba(0,229,255,.06);border:1px solid rgba(0,229,255,.15);font-size:11px;color:var(--mut);line-height:1.8">
       <b style="color:var(--cyan)">🤖 Bot Commands:</b><br>
-      <code>/generatekey</code> — create a member login<br>
+      <code>/generate_key [password] [username] [time]</code> — one-line create<br>
+      <code>/generatekey</code> — step-by-step wizard<br>
       <code>/listmembers</code> — show latest members<br>
-      <code>/help</code> — commands
+      <code>/help</code> — commands<br><br>
+      <b>Time formats:</b> <code>30s</code> · <code>5m</code> · <code>2h</code> · <code>7d</code> · <code>1y</code>
     </div>
 
     <div style="display:flex;justify-content:flex-end;margin-top:16px">
@@ -1570,20 +1710,15 @@ tr:hover td{background:rgba(0,229,255,.04)}
 </div>
 
 <script>
-/* ---------- STRICT AUTH ---------- */
 if (!sessionStorage.getItem('auth')) {
   location.replace('/admin/login');
 }
 
-/* ---------- HELPERS ---------- */
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let TOOLS = []; let EDIT_ID = null; let ME = {role:'member'}; let REFRESH_TIMER = null;
 
-/* ---------- BULLETPROOF LOCAL TIME CONVERSION ---------- */
-// Converts "YYYY-MM-DDTHH:MM" (from datetime-local) to explicit LOCAL timezone ms.
-// This is THE FIX for the expiry bug — no ambiguity across browsers/timezones.
 function localDateTimeToMs(s){
   if(!s) return NaN;
   const [datePart, timePart] = s.split('T');
@@ -1591,7 +1726,6 @@ function localDateTimeToMs(s){
   const [y, mo, d] = datePart.split('-').map(Number);
   const bits = timePart.split(':').map(Number);
   const h = bits[0] || 0, mi = bits[1] || 0, sec = bits[2] || 0;
-  // new Date(y, mo-1, d, h, mi, sec) uses the BROWSER'S LOCAL TIMEZONE unambiguously.
   return new Date(y, mo - 1, d, h, mi, sec, 0).getTime();
 }
 
@@ -1635,7 +1769,6 @@ async function copyText(text){
 function copyAdminUrl(){ copyText(location.origin + '/admin'); }
 function copyBaseUrl(){ copyText(location.origin + '/api'); }
 
-/* ---------- ANIMATED COUNTER ---------- */
 function animateCount(el, target, prefix='', suffix=''){
   if(!el) return;
   const start = 0;
@@ -1651,17 +1784,13 @@ function animateCount(el, target, prefix='', suffix=''){
   requestAnimationFrame(step);
 }
 
-/* ---------- SNOWFALL ---------- */
 (function(){
   const c = document.getElementById('snow'); if(!c) return;
   const ctx = c.getContext('2d');
   let W, H;
   function resize(){ W = c.width = innerWidth; H = c.height = innerHeight; }
   resize(); addEventListener('resize', resize);
-  const flakes = Array.from({length:60}, () => ({
-    x: Math.random()*W, y: Math.random()*H, r: Math.random()*2.2+.3,
-    dx: Math.random()*.4-.2, dy: Math.random()*.35+.15, o: Math.random()*.55+.2
-  }));
+  const flakes = Array.from({length:60}, () => ({x:Math.random()*W,y:Math.random()*H,r:Math.random()*2.2+.3,dx:Math.random()*.4-.2,dy:Math.random()*.35+.15,o:Math.random()*.55+.2}));
   function tick(){
     ctx.clearRect(0,0,W,H);
     for(const f of flakes){
@@ -1677,7 +1806,6 @@ function animateCount(el, target, prefix='', suffix=''){
   tick();
 })();
 
-/* ---------- 3-DOT ---------- */
 const menu3 = $('#menu3'), menu3Btn = $('#menu3Btn');
 function closeMenu3(){ menu3.classList.remove('show'); }
 menu3Btn.addEventListener('click', e => { e.stopPropagation(); menu3.classList.toggle('show'); });
@@ -1696,7 +1824,6 @@ function refreshCurrent(){
   toast('Refreshed','ok'); closeMenu3();
 }
 
-/* ---------- SIDEBAR ---------- */
 const sidebar = $('#sidebar'), overlay = $('#overlay');
 function openMenu(){ sidebar.classList.add('open'); overlay.classList.add('show'); }
 function closeMenu(){ sidebar.classList.remove('open'); overlay.classList.remove('show'); }
@@ -1718,7 +1845,6 @@ function showView(name){
   if(name === 'members') loadMembers();
 }
 
-/* ---------- AUTO REFRESH every 15s (so expired status updates live) ---------- */
 function startAutoRefresh(){
   if(REFRESH_TIMER) clearInterval(REFRESH_TIMER);
   REFRESH_TIMER = setInterval(() => {
@@ -1731,7 +1857,6 @@ function startAutoRefresh(){
   }, 15000);
 }
 
-/* ---------- OVERVIEW ---------- */
 async function loadOverview(){
   const d = await jget('/admin/api/stats?range=30d');
   if(!d || !d.ok) return;
@@ -1755,10 +1880,8 @@ function drawChart(sel, series){
   }).join('');
 }
 
-/* ---------- KEYS ---------- */
 async function loadKeys(){
   const tb = $('#keysBody');
-  // Skeleton while loading
   if(!tb.dataset.loaded){
     tb.innerHTML = '<tr><td colspan="9" style="padding:20px"><div class="skel" style="margin-bottom:8px"></div><div class="skel" style="margin-bottom:8px;width:80%"></div><div class="skel" style="width:60%"></div></td></tr>';
   }
@@ -1831,7 +1954,6 @@ $('#keysBody').addEventListener('click', async (e) => {
   }
 });
 
-/* ---------- KEY MODAL ---------- */
 async function openKeyModal(k){
   EDIT_ID = k ? k.id : null;
   $('#modalTitle').textContent = k ? 'EDIT API KEY' : 'GENERATE API KEY';
@@ -1892,8 +2014,6 @@ async function saveKey(){
   if(!tools.length){ toast('Select at least one tool', 'err'); return; }
   const expVal = $('#kExpiry').value;
   if(!expVal){ toast('Expiry required', 'err'); return; }
-
-  // ⭐ THE FIX: explicit local timezone conversion (no ambiguity)
   const expires_ms = localDateTimeToMs(expVal);
   if(!expires_ms || isNaN(expires_ms)){
     toast('Invalid expiry time', 'err'); return;
@@ -1901,7 +2021,6 @@ async function saveKey(){
   if(expires_ms <= Date.now()){
     toast('Expiry must be in the future', 'err'); return;
   }
-
   const payload = {
     name: $('#kName').value.trim(),
     by_name: $('#kByName').value.trim(),
@@ -1923,7 +2042,6 @@ async function saveKey(){
   } else toast((r && r.error) || 'Failed', 'err');
 }
 
-/* ---------- LOGS ---------- */
 async function loadLogs(){
   const q = $('#logSearch').value.trim();
   const d = await jget('/admin/api/logs?limit=300&q=' + encodeURIComponent(q));
@@ -1942,7 +2060,6 @@ async function loadLogs(){
   ).join('');
 }
 
-/* ---------- REVENUE ---------- */
 async function loadRevenue(){
   const rng = $('#revRange').value;
   const d = await jget('/admin/api/stats?range=' + rng);
@@ -1953,7 +2070,6 @@ async function loadRevenue(){
   drawChart('#revChart2', d.series);
 }
 
-/* ---------- DOCS ---------- */
 async function renderDocs(){
   if(!TOOLS.length){
     const d = await jget('/admin/api/tools');
@@ -1982,26 +2098,27 @@ async function renderDocs(){
   });
 }
 
-/* ---------- MEMBERS ---------- */
 async function loadMembers(){
   const q = ($('#memberSearch')?.value || '').trim();
   const d = await jget('/admin/api/members?q=' + encodeURIComponent(q));
   if(!d || !d.ok) return;
   const tb = $('#membersBody'); if(!tb) return;
   if(!d.members.length){
-    tb.innerHTML = '<tr><td colspan="7" class="empty">No members yet. Use Telegram bot /generatekey.</td></tr>';
+    tb.innerHTML = '<tr><td colspan="8" class="empty">No members yet. Use Telegram bot /generate_key.</td></tr>';
     return;
   }
-  tb.innerHTML = d.members.map(m =>
-    '<tr>' +
+  tb.innerHTML = d.members.map(m => {
+    const exp = m.expires_at ? new Date(m.expires_at).toLocaleString() : 'never';
+    return '<tr>' +
       '<td><span class="mono">'+esc(m.username)+'</span></td>' +
       '<td>'+esc(m.name || '—')+'</td>' +
       '<td><span class="badge '+(m.status==='active'?'b-active':'b-susp')+'">'+esc((m.status||'').toUpperCase())+'</span></td>' +
       '<td style="font-size:10.6px">'+esc((m.created_at||'').replace('T',' ').replace('+00:00',''))+'</td>' +
+      '<td style="font-size:10.6px">'+esc(exp)+'</td>' +
       '<td style="font-size:10.6px">'+esc(m.last_login ? m.last_login.replace('T',' ').replace('+00:00','') : 'never')+'</td>' +
       '<td style="font-size:10.6px">'+esc(m.created_by)+'</td>' +
-      '<td><button class="btn red sm" data-act="del-member" data-id="'+m.id+'">DELETE</button></td></tr>'
-  ).join('');
+      '<td><button class="btn red sm" data-act="del-member" data-id="'+m.id+'">DELETE</button></td></tr>';
+  }).join('');
   tb.querySelectorAll('button[data-act="del-member"]').forEach(btn => {
     btn.onclick = async () => {
       if(!confirm('Delete this member?')) return;
@@ -2012,7 +2129,6 @@ async function loadMembers(){
   });
 }
 
-/* ---------- TELEGRAM WIZARD ---------- */
 function openTgModal(){
   $('#tgModal').classList.add('show');
   document.body.style.overflow = 'hidden';
@@ -2032,7 +2148,10 @@ async function refreshTgStatus(){
     const info = (d.info && d.info.result) || {};
     if(info.url){
       $('#wiz4').classList.add('done');
-      $('#tgInstallStatus').innerHTML = '✅ Bot installed · webhook: <span class="mono">'+esc(info.url)+'</span><br>Send <code>/generatekey</code>';
+      $('#tgInstallStatus').innerHTML = '✅ Webhook active · polling may be used instead';
+    } else {
+      $('#wiz4').classList.add('done');
+      $('#tgInstallStatus').innerHTML = '✅ Polling mode (24/7) — no webhook needed';
     }
   }
 }
@@ -2065,12 +2184,12 @@ async function saveTgPublic(){
 }
 function autofillPublic(){ $('#tgPublicInput').value = location.origin; }
 async function installBot(){
-  $('#tgInstallStatus').textContent = '⏳ Installing...';
+  $('#tgInstallStatus').textContent = '⏳ Starting polling bot...';
   const r = await jsend('/admin/api/telegram/install', 'POST', {});
   if(r && r.ok){
     $('#wiz4').classList.add('done');
-    $('#tgInstallStatus').innerHTML = '✅ <b>Installed & started!</b>' + (r.test_sent ? '<br>✅ Test sent.' : '') + '<br>Send <code>/generatekey</code>';
-    toast('Bot installed','ok');
+    $('#tgInstallStatus').innerHTML = '✅ <b>Bot started in polling mode (24/7)!</b>' + (r.test_sent ? '<br>✅ Test sent.' : '') + '<br>Send <code>/generate_key vernex@16vx john 1d</code>';
+    toast('Bot started 24/7','ok');
   } else {
     $('#tgInstallStatus').innerHTML = '❌ ' + esc((r && r.error) || 'Failed');
     toast('Failed','err');
@@ -2082,7 +2201,6 @@ async function testBot(){
   else toast((r && r.error) || 'Failed','err');
 }
 
-/* ---------- INIT ---------- */
 (async function init(){
   const me = await jget('/admin/api/me');
   if(me && me.ok){
@@ -2102,13 +2220,21 @@ async function testBot(){
 # ----------------------------- BOOT ------------------------------
 init_db()
 
+# Pre-seed the bot token into the DB if empty (so the poller always has one)
+if not get_setting("tg_bot_token"):
+    set_setting("tg_bot_token", HARDCODED_BOT_TOKEN)
+
+# Start the 24/7 polling bot thread
+start_bot_thread()
+
 if __name__ == "__main__":
-    print("=" * 62)
-    print("  SHAYAN_EXPLORER · OSINT API CONTROL CENTER v4")
+    print("=" * 70)
+    print("  SHAYAN_EXPLORER · OSINT API CONTROL CENTER v5")
     print(f"  DB      : {DB_PATH}")
     print("  URL     : http://127.0.0.1:5000")
     print(f"  Admin   : {ADMIN_USER} / {ADMIN_PASS}")
     print(f"  Contact : @{TELEGRAM_CONTACT}")
-    print(f"  Telegram: {'configured' if get_bot_token() else 'NOT configured (set via UI)'}")
-    print("=" * 62)
+    print(f"  Bot     : {'polling 24/7 ON' if get_bot_token() else 'NO TOKEN'}")
+    print(f"  Music   : {MUSIC_API_BASE}/search?song=...")
+    print("=" * 70)
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
