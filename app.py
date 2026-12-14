@@ -1,117 +1,130 @@
 #!/usr/bin/env python3
 """
 VERNEX // SHAYAN_EXPLORER — Full API Shop Telegram Bot
-Admin Panel + API Shop + Wallet + Reseller + Razorpay QR + Key Management + URL Tracking
+Railway-ready (health check + API proxy included)
 """
 
 import asyncio
 import base64
-from datetime import date, datetime, timedelta, timezone
 import io
 import json
 import logging
 import os
-from pathlib import Path
 import secrets
 import sys
 import time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import aiohttp
+from aiohttp import web
 from telegram import (
-    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
-    KeyboardButton, MenuButtonCommands, ReplyKeyboardMarkup, Update,
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    MenuButtonCommands,
+    ReplyKeyboardMarkup,
+    Update,
 )
-from telegram.constants import ChatType
 from telegram.error import TelegramError
 from telegram.ext import (
-    ApplicationBuilder, CallbackQueryHandler, CommandHandler,
-    ContextTypes, MessageHandler, filters,
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
 )
 
-# ---------- Logging ----------
+# ==================== LOGGING ====================
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO, stream=sys.stdout,
+    level=logging.INFO,
+    stream=sys.stdout,
 )
 logger = logging.getLogger("VERNEX_BOT")
 
-# ---------- CONFIG ----------
-BOT_TOKEN        = "9215197104:AAF4q7uh_duaFuKquq8lKMkk6WvgR1KCBKk".strip()
-API_KEY          = "shayan".strip()
-BASE_URL         = "https://asgardx5.up.railway.app/api".strip()
-OWNER_HANDLE     = "@asgardx5"
-BRAND_TAG        = "VERNEX // SHAYAN_EXPLORER"
-ADMIN_ID         = 9248817574
-UNLIMITED_IDS    = {9248817574}
+# ==================== CONFIG ====================
+BOT_TOKEN = "9215197104:AAF4q7uh_duaFuKquq8lKMkk6WvgR1KCBKk".strip()
+API_KEY = "shayan".strip()
+BASE_URL = "https://asgardx5.up.railway.app/api".strip()
+OWNER_HANDLE = "@asgardx5"
+BRAND_TAG = "VERNEX // SHAYAN_EXPLORER"
+ADMIN_ID = 9248817574
+UNLIMITED_IDS = {9248817574}
 DAILY_CREDIT_LIMIT = 5
 
-RAZORPAY_KEY_ID     = "rzp_live_U4qnvTurDks4j4".strip()
+RAZORPAY_KEY_ID = "rzp_live_U4qnvTurDks4j4".strip()
 RAZORPAY_KEY_SECRET = "PJCZLlwKHTpKooF4bQ7lCfUW".strip()
-RAZORPAY_API_BASE   = "https://api.razorpay.com/v1"
+RAZORPAY_API_BASE = "https://api.razorpay.com/v1"
 
-BASE_DIR       = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent
 DATA_FILE_PATH = BASE_DIR / "bot_data.json"
 
-AUTO_DELETE_SECONDS     = 60
+AUTO_DELETE_SECONDS = 60
 AUTO_DELETE_LONG_SECONDS = 180
 
-# ---------- ALL APIs ----------
+# ==================== ALL APIs ====================
 TOOLS = {
-    "num2pic":     ("🖼️ Number to Photo",                "num2pic",     "number",   {}, []),
-    "number":      ("📱 Phone Number Lookup",            "number",      "num",      {}, []),
-    "address":     ("📍 Address Lookup",                 "address",     "address",  {}, []),
-    "email":       ("📧 Email Lookup",                   "email",       "email",    {}, []),
-    "numleak":     ("🚨 Number Exposure Check",          "numleak",     "num",      {}, []),
-    "pk":          ("📞 Phone Lookup (PK)",              "pk",          "num",      {}, []),
-    "name":        ("🪪 Name Lookup",                    "name",        "name",     {}, []),
-    "adv":         ("⚡ Advanced Lookup",                "adv",         "num",      {}, []),
-    "paytm":       ("💳 Paytm Account Info",             "paytm",       "num",      {}, []),
-    "calltracer":  ("📡 Call Trace Lookup",              "calltracer",  "num",      {}, []),
-    "imei":        ("📟 IMEI Lookup",                    "imei",        "imei",     {}, []),
-    "bomber":      ("💥 SMS Dispatch Test",              "bomber",      "number",   {"counter": "5"}, ["counter"]),
-    "pincode":     ("📮 Postal Code Lookup",             "pincode",     "pin",      {}, []),
-    "ip":          ("🌐 IP Address Lookup",              "ip",          "ip",       {}, []),
-    "aadhar":      ("🪪 Aadhaar Lookup",                 "aadhar",      "num",      {}, []),
-    "adharfamily": ("👨‍👩‍👧‍👦 Aadhaar Household Lookup",     "adharfamily", "num",      {}, []),
-    "voter":       ("🗳️ Voter ID Lookup",                "voter",       "id",       {}, []),
-    "upi":         ("💸 UPI ID Lookup",                  "upi",         "upi",      {}, []),
-    "numtoupi":    ("🔢 Number to UPI Lookup",           "numtoupi",    "num",      {}, []),
-    "name2gstin":  ("🏢 Entity Name to GSTIN",           "name2gstin",  "name",     {}, []),
-    "pantogstin":  ("🧾 PAN to GSTIN Lookup",            "pantogstin",  "pan",      {}, []),
-    "pan":         ("💳 PAN Lookup",                     "pan",         "pan",      {}, []),
-    "panadv":      ("📊 PAN Detailed Lookup",            "panadv",      "pan",      {}, []),
-    "gstin2pan":   ("🔄 GSTIN to PAN Lookup",            "gstin2pan",   "gstin",    {}, []),
-    "gstreturns":  ("📑 GST Filing Records",             "gstreturns",  "gstin",    {}, ["financial_year"]),
-    "ifsc":        ("🏦 IFSC Code Lookup",               "ifsc",        "ifsc",     {}, []),
-    "vehicle":     ("🚗 Vehicle Registration Lookup",    "vehicle",     "vehicle",  {}, []),
-    "veh2":        ("🚘 Vehicle Lookup v2",              "veh2",        "vehicle",  {}, []),
-    "veh2num":     ("🔍 Vehicle to Number Lookup",       "veh2num",     "vehicle",  {}, []),
-    "num2veh":     ("🔢 Number to Vehicle Lookup",       "num2veh",     "num",      {}, []),
-    "fastag":      ("🛣️ FASTag Lookup",                  "fastag",      "vehicle",  {}, []),
-    "challan":     ("🚨 Traffic Challan Lookup",         "challan",     "vehicle",  {}, []),
-    "rcpdf":       ("📄 Registration Certificate Lookup","rcpdf",       "vehicle",  {}, []),
-    "rcchip":      ("💾 RC Chip Lookup",                 "rcchip",      "vehicle",  {}, []),
-    "insta":       ("📸 Instagram Profile Lookup",       "insta",       "username", {}, []),
-    "tg":          ("✈️ Telegram Profile Lookup",        "tg",          "info",     {}, []),
-    "tgidinfo":    ("🆔 Telegram ID Lookup",             "tgidinfo",    "id",       {}, []),
-    "snap":        ("👻 Snapchat Profile Lookup",        "snap",        "username", {}, []),
-    "git":         ("💻 GitHub Profile Lookup",          "git",         "username", {}, []),
-    "ff":          ("🎮 Free Fire UID Lookup",           "ff",          "uid",      {}, []),
-    "bgmi":        ("🎯 BGMI UID Lookup",                "bgmi",        "uid",      {}, []),
-    "music":       ("🎵 Audio Track Retrieval",          "music",       "song",     {}, []),
+    "num2pic":     ("🖼️ Number to Photo",                 "num2pic",     "number",   {}, []),
+    "number":      ("📱 Phone Number Lookup",             "number",      "num",      {}, []),
+    "address":     ("📍 Address Lookup",                  "address",     "address",  {}, []),
+    "email":       ("📧 Email Lookup",                    "email",       "email",    {}, []),
+    "numleak":     ("🚨 Number Exposure Check",           "numleak",     "num",      {}, []),
+    "pk":          ("📞 Phone Lookup (PK)",               "pk",          "num",      {}, []),
+    "name":        ("🪪 Name Lookup",                     "name",        "name",     {}, []),
+    "adv":         ("⚡ Advanced Lookup",                  "adv",         "num",      {}, []),
+    "paytm":       ("💳 Paytm Account Info",              "paytm",       "num",      {}, []),
+    "calltracer":  ("📡 Call Trace Lookup",               "calltracer",  "num",      {}, []),
+    "imei":        ("📟 IMEI Lookup",                     "imei",        "imei",     {}, []),
+    "bomber":      ("💥 SMS Dispatch Test",               "bomber",      "number",   {"counter": "5"}, ["counter"]),
+    "pincode":     ("📮 Postal Code Lookup",              "pincode",     "pin",      {}, []),
+    "ip":          ("🌐 IP Address Lookup",               "ip",          "ip",       {}, []),
+    "aadhar":      ("🪪 Aadhaar Lookup",                  "aadhar",      "num",      {}, []),
+    "adharfamily": ("👨‍👩‍👧‍👦 Aadhaar Household Lookup",      "adharfamily", "num",      {}, []),
+    "voter":       ("🗳️ Voter ID Lookup",                 "voter",       "id",       {}, []),
+    "upi":         ("💸 UPI ID Lookup",                   "upi",         "upi",      {}, []),
+    "numtoupi":    ("🔢 Number to UPI Lookup",            "numtoupi",    "num",      {}, []),
+    "name2gstin":  ("🏢 Entity Name to GSTIN",            "name2gstin",  "name",     {}, []),
+    "pantogstin":  ("🧾 PAN to GSTIN Lookup",             "pantogstin",  "pan",      {}, []),
+    "pan":         ("💳 PAN Lookup",                      "pan",         "pan",      {}, []),
+    "panadv":      ("📊 PAN Detailed Lookup",             "panadv",      "pan",      {}, []),
+    "gstin2pan":   ("🔄 GSTIN to PAN Lookup",             "gstin2pan",   "gstin",    {}, []),
+    "gstreturns":  ("📑 GST Filing Records",              "gstreturns",  "gstin",    {}, ["financial_year"]),
+    "ifsc":        ("🏦 IFSC Code Lookup",                "ifsc",        "ifsc",     {}, []),
+    "vehicle":     ("🚗 Vehicle Registration Lookup",     "vehicle",     "vehicle",  {}, []),
+    "veh2":        ("🚘 Vehicle Lookup v2",               "veh2",        "vehicle",  {}, []),
+    "veh2num":     ("🔍 Vehicle to Number Lookup",        "veh2num",     "vehicle",  {}, []),
+    "num2veh":     ("🔢 Number to Vehicle Lookup",        "num2veh",     "num",      {}, []),
+    "fastag":      ("🛣️ FASTag Lookup",                   "fastag",      "vehicle",  {}, []),
+    "challan":     ("🚨 Traffic Challan Lookup",          "challan",     "vehicle",  {}, []),
+    "rcpdf":       ("📄 Registration Certificate Lookup", "rcpdf",       "vehicle",  {}, []),
+    "rcchip":      ("💾 RC Chip Lookup",                  "rcchip",      "vehicle",  {}, []),
+    "insta":       ("📸 Instagram Profile Lookup",        "insta",       "username", {}, []),
+    "tg":          ("✈️ Telegram Profile Lookup",         "tg",          "info",     {}, []),
+    "tgidinfo":    ("🆔 Telegram ID Lookup",              "tgidinfo",    "id",       {}, []),
+    "snap":        ("👻 Snapchat Profile Lookup",         "snap",        "username", {}, []),
+    "git":         ("💻 GitHub Profile Lookup",           "git",         "username", {}, []),
+    "ff":          ("🎮 Free Fire UID Lookup",            "ff",          "uid",      {}, []),
+    "bgmi":        ("🎯 BGMI UID Lookup",                 "bgmi",        "uid",      {}, []),
+    "music":       ("🎵 Audio Track Retrieval",           "music",       "song",     {}, []),
 }
 
 API_PLANS = {
-    "1w":       {"label": "📅 1 Week",    "days": 7,   "price": 29},
-    "1m":       {"label": "📅 1 Month",   "days": 30,  "price": 79},
-    "3m":       {"label": "📅 3 Months",  "days": 90,  "price": 199},
-    "lifetime": {"label": "♾️ Lifetime",  "days": None,"price": 499},
+    "1w":       {"label": "📅 1 Week",   "days": 7,    "price": 29},
+    "1m":       {"label": "📅 1 Month",  "days": 30,   "price": 79},
+    "3m":       {"label": "📅 3 Months", "days": 90,   "price": 199},
+    "lifetime": {"label": "♾️ Lifetime", "days": None, "price": 499},
 }
 
 RESELLER_PRICE = 119
 RESELLER_DISCOUNT = 0.20
 
-# ---------- Helpers ----------
+# ==================== GLOBAL DATA ====================
+GLOBAL_BOT_DATA = {}
+
+# ==================== HELPERS ====================
 def _safe_md(text: str) -> str:
     return str(text).replace("`", "'").replace("*", "").replace("_", "-")
 
@@ -124,65 +137,60 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         os.fsync(f.fileno())
     os.replace(tmp, path)
 
-def _default_event_config(prompt: str) -> dict:
-    return {"media_mode": "dp", "file_id": None, "prompt": prompt}
+def build_payload(bot_data: dict) -> dict:
+    return {
+        "credits": {str(uid): rec for uid, rec in bot_data.get("credits_store", {}).items()},
+        "processed_payments": list(bot_data.get("processed_payments", set())),
+        "api_keys": bot_data.get("api_keys", {}),
+        "orders": bot_data.get("orders", []),
+        "reseller_users": list(bot_data.get("reseller_users", [])),
+        "buy_video_file_id": bot_data.get("buy_video_file_id"),
+        "known_chats": list(bot_data.get("known_chats", set())),
+    }
 
-DEFAULT_WELCOME_PROMPT = (
-    "🎉✨ Welcome to {chat_title}! 🚀💎\n"
-    "👤 Name: {name}\n🏷️ Username: {username}\n🆔 Chat ID: {chat_id}"
-)
-DEFAULT_LEAVE_PROMPT = (
-    "👋💨 Member left {chat_title}! 📉💔\n"
-    "👤 Name: {name}\n🏷️ Username: {username}\n🆔 Chat ID: {chat_id}"
-)
+def save_bot_data(bot_data: dict) -> None:
+    try:
+        _atomic_write_json(DATA_FILE_PATH, build_payload(bot_data))
+    except Exception as exc:
+        logger.warning("save_bot_data failed: %s", exc)
+
+def save_persistent_data(context: ContextTypes.DEFAULT_TYPE) -> None:
+    save_bot_data(context.bot_data)
 
 def load_persistent_data() -> dict:
     default = {
-        "credits": {}, "processed_payments": [], "force_channels": [],
-        "known_chats": [], "cloned_bots": {}, "verified_contacts": {},
-        "api_keys": {}, "orders": [], "reseller_users": [],
-        "buy_video_file_id": None, "log_group_id": None,
-        "clone_bio": "💎 THE BOT IS CLONED BY @asgardx5_bot ⚡\n🔎 OSINT",
-        "clone_description": "💎 THE BOT IS CLONED BY @asgardx5_bot ⚡\n🔎 OSINT",
-        "welcome_config": _default_event_config(DEFAULT_WELCOME_PROMPT),
-        "leave_config": _default_event_config(DEFAULT_LEAVE_PROMPT),
+        "credits_store": {},
+        "processed_payments": set(),
+        "api_keys": {},
+        "orders": [],
+        "reseller_users": [],
+        "buy_video_file_id": None,
+        "known_chats": set(),
     }
     if not DATA_FILE_PATH.exists():
         return default
     try:
         with open(DATA_FILE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-            for k, v in default.items():
-                data.setdefault(k, v)
-            return data
+        return {
+            "credits_store": {int(k): v for k, v in data.get("credits", {}).items()},
+            "processed_payments": set(data.get("processed_payments", [])),
+            "api_keys": data.get("api_keys", {}),
+            "orders": data.get("orders", []),
+            "reseller_users": data.get("reseller_users", []),
+            "buy_video_file_id": data.get("buy_video_file_id"),
+            "known_chats": set(data.get("known_chats", [])),
+        }
     except Exception as exc:
-        logger.warning("Failed to load: %s", exc)
+        logger.warning("load_persistent_data failed: %s", exc)
         return default
 
-def save_persistent_data(context: ContextTypes.DEFAULT_TYPE) -> None:
-    payload = {
-        "credits": {str(uid): rec for uid, rec in context.bot_data.get("credits_store", {}).items()},
-        "processed_payments": list(context.bot_data.get("processed_payments", set())),
-        "force_channels": list(context.bot_data.get("force_channels", [])),
-        "known_chats": list(context.bot_data.get("known_chats", set())),
-        "cloned_bots": context.bot_data.get("cloned_bots", {}),
-        "verified_contacts": context.bot_data.get("verified_contacts", {}),
-        "api_keys": context.bot_data.get("api_keys", {}),
-        "orders": context.bot_data.get("orders", []),
-        "reseller_users": list(context.bot_data.get("reseller_users", [])),
-        "buy_video_file_id": context.bot_data.get("buy_video_file_id"),
-        "log_group_id": context.bot_data.get("log_group_id"),
-        "clone_bio": str(context.bot_data.get("clone_bio", "")),
-        "clone_description": str(context.bot_data.get("clone_description", "")),
-        "welcome_config": context.bot_data.get("welcome_config", _default_event_config(DEFAULT_WELCOME_PROMPT)),
-        "leave_config": context.bot_data.get("leave_config", _default_event_config(DEFAULT_LEAVE_PROMPT)),
-    }
-    try:
-        _atomic_write_json(DATA_FILE_PATH, payload)
-    except Exception as exc:
-        logger.warning("Failed to save: %s", exc)
+def track_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat:
+        known = context.bot_data.setdefault("known_chats", set())
+        known.add(chat.id)
 
-# ---------- Auto-delete ----------
 def schedule_auto_delete(bot, chat_id: int, message_id: int, delay: int = AUTO_DELETE_SECONDS) -> None:
     async def _delete():
         try:
@@ -192,7 +200,7 @@ def schedule_auto_delete(bot, chat_id: int, message_id: int, delay: int = AUTO_D
             pass
     asyncio.create_task(_delete())
 
-# ---------- Wallet ----------
+# ==================== WALLET ====================
 def get_user_wallet(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> dict:
     today = date.today().isoformat()
     store = context.bot_data.setdefault("credits_store", {})
@@ -221,9 +229,15 @@ def deduct_funds(context: ContextTypes.DEFAULT_TYPE, user_id: int, amount: int) 
     remaining = max(0, amount)
     removed = 0
     extra = int(rec.get("extra", 0))
-    t = min(extra, remaining); rec["extra"] = extra - t; remaining -= t; removed += t
+    t = min(extra, remaining)
+    rec["extra"] = extra - t
+    remaining -= t
+    removed += t
     daily = int(rec.get("daily", 0))
-    t = min(daily, remaining); rec["daily"] = daily - t; remaining -= t; removed += t
+    t = min(daily, remaining)
+    rec["daily"] = daily - t
+    remaining -= t
+    removed += t
     save_persistent_data(context)
     return removed, get_balance(context, user_id)
 
@@ -235,7 +249,7 @@ def effective_price(context: ContextTypes.DEFAULT_TYPE, user_id: int, base_price
         return int(round(base_price * (1 - RESELLER_DISCOUNT)))
     return base_price
 
-# ---------- Razorpay ----------
+# ==================== RAZORPAY ====================
 def _rzp_headers() -> dict:
     token_bytes = f"{RAZORPAY_KEY_ID}:{RAZORPAY_KEY_SECRET}".encode("utf-8")
     b64 = base64.b64encode(token_bytes).decode("ascii")
@@ -288,7 +302,10 @@ async def check_qr_payment(qr_id: str, expected_paise: int) -> str | None:
         return None
     return None
 
-# ---------- Keys ----------
+# ==================== KEYS ====================
+def get_public_domain() -> str:
+    return os.environ.get("RAILWAY_PUBLIC_DOMAIN") or os.environ.get("PUBLIC_DOMAIN") or "your-app.up.railway.app"
+
 def generate_api_key(owner_id: int, tool_key: str, plan_key: str,
                      key_name: str, owner_name: str) -> tuple[str, dict]:
     plan = API_PLANS[plan_key]
@@ -296,6 +313,8 @@ def generate_api_key(owner_id: int, tool_key: str, plan_key: str,
     exp = None if plan["days"] is None else (now + timedelta(days=plan["days"])).isoformat()
     key = "vk_" + secrets.token_urlsafe(32).replace("-", "").replace("_", "")[:32]
     endpoint = TOOLS[tool_key][1]
+    domain = get_public_domain()
+    url = f"https://{domain}/api/v1/{endpoint}?key={key}&query={{input}}"
     entry = {
         "key": key,
         "owner_id": owner_id,
@@ -307,7 +326,7 @@ def generate_api_key(owner_id: int, tool_key: str, plan_key: str,
         "hits": 0,
         "key_name": key_name,
         "owner_name": owner_name,
-        "url": f"https://api.vernyex.com/api/v1/{endpoint}?key={key}&query={{input}}",
+        "url": url,
     }
     return key, entry
 
@@ -316,8 +335,12 @@ def record_order(context: ContextTypes.DEFAULT_TYPE, user_id: int,
     orders = context.bot_data.setdefault("orders", [])
     orders.append({
         "order_id": f"ORD-{int(time.time())}-{user_id}",
-        "user_id": user_id, "item": item, "plan": plan,
-        "amount": amount, "ts": int(time.time()), "status": status,
+        "user_id": user_id,
+        "item": item,
+        "plan": plan,
+        "amount": amount,
+        "ts": int(time.time()),
+        "status": status,
     })
     save_persistent_data(context)
 
@@ -325,7 +348,7 @@ def list_user_keys(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> list[tup
     return [(k, v) for k, v in context.bot_data.get("api_keys", {}).items()
             if int(v.get("owner_id", 0)) == user_id]
 
-# ---------- Keyboards ----------
+# ==================== KEYBOARDS ====================
 def build_main_menu() -> ReplyKeyboardMarkup:
     kb = [
         [KeyboardButton("🔌 API Shop"),      KeyboardButton("📺 How to Buy")],
@@ -367,12 +390,11 @@ def build_admin_inline() -> InlineKeyboardMarkup:
          InlineKeyboardButton("📢 Broadcast",      callback_data="adm:broadcast")],
         [InlineKeyboardButton("📡 Tracked URLs",   callback_data="adm:urls"),
          InlineKeyboardButton("💾 Export Data",    callback_data="adm:export")],
-        [InlineKeyboardButton("📢 Force Channels", callback_data="adm:channels"),
-         InlineKeyboardButton("🧹 Clear Expired",  callback_data="adm:expired")],
+        [InlineKeyboardButton("🧹 Clear Expired",  callback_data="adm:expired")],
         [InlineKeyboardButton("❌ Close",          callback_data="adm:close")],
     ])
 
-# ---------- Reply helpers ----------
+# ==================== REPLY HELPERS ====================
 async def reply_rich(message, text: str, reply_markup=None, parse_mode="Markdown"):
     try:
         return await message.reply_text(text[:4090], parse_mode=parse_mode, reply_markup=reply_markup)
@@ -383,7 +405,7 @@ async def reply_rich(message, text: str, reply_markup=None, parse_mode="Markdown
         except Exception:
             return None
 
-# ---------- Command handlers ----------
+# ==================== COMMAND HANDLERS ====================
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not update.message:
@@ -455,7 +477,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "2️⃣ *🔌 API Shop* → pick API → pick plan → send `<key_name> <owner_name>`\n"
         "3️⃣ Bot generates your *API key* + *URL* automatically\n"
         "4️⃣ Key expires automatically when plan ends — you'll get an alert\n"
-        "5️⃣ Use the URL: `https://api.vernyex.com/api/v1/<endpoint>?key=<YOUR_KEY>&query=<INPUT>`\n"
+        "5️⃣ Use the URL: `https://your-domain.up.railway.app/api/v1/<endpoint>?key=<YOUR_KEY>&query=<INPUT>`\n"
         "6️⃣ *🤝 Reseller* (₹119) unlocks 20% discount on every key purchase\n"
         f"\n🎧 Support: `{OWNER_HANDLE}`"
     )
@@ -533,7 +555,7 @@ async def reseller_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     ]])
     await reply_rich(update.message, text, reply_markup=kb)
 
-# ---------- Shop callbacks ----------
+# ==================== SHOP CALLBACKS ====================
 async def shop_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query:
@@ -544,7 +566,6 @@ async def shop_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not user:
         return
     parts = data.split(":")
-
     if len(parts) < 2:
         return
     action = parts[1]
@@ -633,7 +654,7 @@ async def shop_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await query.answer("Use 💰 Add Fund button in main menu", show_alert=True)
         return
 
-# ---------- Reseller callback ----------
+# ==================== RESELLER CALLBACK ====================
 async def reseller_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query:
@@ -676,52 +697,12 @@ async def reseller_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         qr_msg = await query.message.reply_text(caption, parse_mode="Markdown")
 
     asyncio.create_task(
-        poll_reseller_payment(context, user.id, qr_id, qr_msg.chat_id, qr_msg.message_id)
+        poll_qr_payment(context, user.id, RESELLER_PRICE, qr_id, qr_msg.chat_id, qr_msg.message_id, "reseller")
     )
 
-async def poll_reseller_payment(context: ContextTypes.DEFAULT_TYPE, user_id: int,
-                                qr_id: str, chat_id: int, qr_msg_id: int) -> None:
-    expected_paise = RESELLER_PRICE * 100
-    deadline = time.time() + 15 * 60
-    while time.time() < deadline:
-        await asyncio.sleep(2)
-        try:
-            payment_id = await check_qr_payment(qr_id, expected_paise)
-            if payment_id:
-                processed = context.bot_data.setdefault("processed_payments", set())
-                if payment_id in processed:
-                    return
-                processed.add(payment_id)
-
-                resellers = context.bot_data.setdefault("reseller_users", [])
-                if user_id not in resellers:
-                    resellers.append(user_id)
-                record_order(context, user_id, "Reseller Plan", f"₹{RESELLER_PRICE}", RESELLER_PRICE)
-
-                try:
-                    await context.bot.delete_message(chat_id=chat_id, message_id=qr_msg_id)
-                except Exception:
-                    pass
-
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        "🎉 *Reseller Activated!* ✅\n"
-                        "━━━━━━━━━━━━━━━━━━━━\n"
-                        "You now get 20% off every API key purchase.\n"
-                        f"👑 Support: `{OWNER_HANDLE}`"
-                    ),
-                    parse_mode="Markdown",
-                )
-                return
-        except asyncio.CancelledError:
-            return
-        except Exception:
-            pass
-
-# ---------- Payment polling for Add Fund ----------
-async def poll_add_fund(context: ContextTypes.DEFAULT_TYPE, user_id: int, amount_rs: int,
-                        qr_id: str, chat_id: int, qr_msg_id: int) -> None:
+# ==================== PAYMENT POLLING ====================
+async def poll_qr_payment(context: ContextTypes.DEFAULT_TYPE, user_id: int, amount_rs: int,
+                          qr_id: str, chat_id: int, qr_msg_id: int, purpose_type: str) -> None:
     expected_paise = amount_rs * 100
     deadline = time.time() + 15 * 60
     while time.time() < deadline:
@@ -734,34 +715,44 @@ async def poll_add_fund(context: ContextTypes.DEFAULT_TYPE, user_id: int, amount
                     return
                 processed.add(payment_id)
 
-                new_bal = add_funds(context, user_id, amount_rs)
-                record_order(context, user_id, "Wallet Top-up", f"₹{amount_rs}", amount_rs)
-
-                # Auto-delete QR
-                try:
-                    await context.bot.delete_message(chat_id=chat_id, message_id=qr_msg_id)
-                except Exception:
-                    pass
-
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=(
+                if purpose_type == "fund":
+                    new_bal = add_funds(context, user_id, amount_rs)
+                    record_order(context, user_id, "Wallet Top-up", f"₹{amount_rs}", amount_rs)
+                    text = (
                         "🎉 *Congratulations!* Fund Added Successfully ✅\n"
                         "━━━━━━━━━━━━━━━━━━━━\n"
                         f"💰 Amount: `₹{amount_rs}`\n"
                         f"🧾 Payment ID: `{payment_id}`\n"
                         f"💳 New Balance: `{new_bal}` Credits\n"
                         f"👑 Support: `{OWNER_HANDLE}`"
-                    ),
-                    parse_mode="Markdown",
-                )
+                    )
+                else:  # reseller
+                    resellers = context.bot_data.setdefault("reseller_users", [])
+                    if user_id not in resellers:
+                        resellers.append(user_id)
+                    record_order(context, user_id, "Reseller Plan", f"₹{RESELLER_PRICE}", RESELLER_PRICE)
+                    text = (
+                        "🎉 *Reseller Activated!* ✅\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        "You now get 20% off every API key purchase.\n"
+                        f"👑 Support: `{OWNER_HANDLE}`"
+                    )
+
+                # Auto-delete QR message
+                try:
+                    await context.bot.delete_message(chat_id=chat_id, message_id=qr_msg_id)
+                except Exception:
+                    pass
+
+                await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown")
+                save_persistent_data(context)
                 return
         except asyncio.CancelledError:
             return
         except Exception as exc:
             logger.debug("Poll error: %s", exc)
 
-# ---------- Admin panel ----------
+# ==================== ADMIN PANEL ====================
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not update.message:
@@ -852,7 +843,6 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         keys = context.bot_data.get("api_keys", {})
         lines = ["🔑 *All API Keys*", "━━━━━━━━━━━━━━━━━━━━"]
         for k, v in list(keys.items())[:30]:
-            exp = v.get("expires_at") or "never"
             state = "✅" if v.get("active") else "❌"
             lines.append(
                 f"{state} `{k[:16]}...` | u:`{v.get('owner_id')}` | `{v.get('tool_key')}` | "
@@ -953,12 +943,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     if action == "export":
         try:
-            payload = {
-                "credits": {str(uid): r for uid, r in context.bot_data.get("credits_store", {}).items()},
-                "api_keys": context.bot_data.get("api_keys", {}),
-                "orders": context.bot_data.get("orders", []),
-                "reseller_users": context.bot_data.get("reseller_users", []),
-            }
+            payload = build_payload(context.bot_data)
             raw = json.dumps(payload, indent=2, ensure_ascii=False)
             stream = io.BytesIO(raw.encode("utf-8"))
             stream.name = "vernyex_export.json"
@@ -968,22 +953,6 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await query.edit_message_text(f"❌ Export failed: {_safe_md(str(exc))}")
             except Exception:
                 pass
-        return
-
-    if action == "channels":
-        context.user_data["awaiting"] = "admin_channel"
-        ch = context.bot_data.get("force_channels", [])
-        text = "📢 *Force-Join Channels*\n━━━━━━━━━━━━━━━━━━━━\n"
-        if ch:
-            for i, c in enumerate(ch, 1):
-                text += f"{i}. `{c}`\n"
-        else:
-            text += "None configured.\n"
-        text += "\nSend a new channel `@name` or `-100...` to add."
-        try:
-            await query.edit_message_text(text, parse_mode="Markdown")
-        except Exception:
-            pass
         return
 
     if action == "expired":
@@ -1017,7 +986,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except Exception:
         pass
 
-# ---------- Text handler ----------
+# ==================== TEXT HANDLER ====================
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
@@ -1027,39 +996,25 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     track_chat(update, context)
 
-    # Menu buttons
-    if text == "🔌 API Shop":
-        await update.message.reply_text(
-            "🔌 *API Shop* — Choose an API:",
-            reply_markup=build_shop_inline(),
-            parse_mode="Markdown",
-        )
-        return
-    if text == "📺 How to Buy":
-        await buy_video_cmd(update, context)
-        return
-    if text == "👤 Profile":
-        await profile_cmd(update, context)
-        return
-    if text == "📦 My Orders":
-        await orders_cmd(update, context)
-        return
-    if text == "💰 Add Fund":
-        await add_fund_cmd(update, context)
-        return
-    if text == "🤝 Reseller":
-        await reseller_cmd(update, context)
-        return
-    if text == "❓ Help":
-        await help_cmd(update, context)
-        return
-    if text == "🎧 Support":
-        await support_cmd(update, context)
+    # Menu buttons (clear awaiting)
+    menu_actions = {
+        "🔌 API Shop": lambda: _shop_menu(update, context),
+        "📺 How to Buy": lambda: buy_video_cmd(update, context),
+        "👤 Profile": lambda: profile_cmd(update, context),
+        "📦 My Orders": lambda: orders_cmd(update, context),
+        "💰 Add Fund": lambda: add_fund_cmd(update, context),
+        "🤝 Reseller": lambda: reseller_cmd(update, context),
+        "❓ Help": lambda: help_cmd(update, context),
+        "🎧 Support": lambda: support_cmd(update, context),
+    }
+    if text in menu_actions:
+        context.user_data.pop("awaiting", None)
+        await menu_actions[text]()
         return
 
     awaiting = context.user_data.get("awaiting")
 
-    # --- Add Fund flow ---
+    # ---- Add Fund ----
     if awaiting == "add_fund_amount":
         try:
             amt = int(text)
@@ -1101,11 +1056,11 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             qr_msg = await update.message.reply_text(caption, parse_mode="Markdown")
 
         asyncio.create_task(
-            poll_add_fund(context, user.id, amt, qr_id, qr_msg.chat_id, qr_msg.message_id)
+            poll_qr_payment(context, user.id, amt, qr_id, qr_msg.chat_id, qr_msg.message_id, "fund")
         )
         return
 
-    # --- Key meta flow ---
+    # ---- Key meta ----
     if awaiting == "key_meta":
         tool_key = context.user_data.get("selected_tool")
         plan_key = context.user_data.get("selected_plan")
@@ -1154,7 +1109,6 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         await reply_rich(update.message, reply_text)
 
-        # Notify admin
         try:
             await context.bot.send_message(
                 chat_id=ADMIN_ID,
@@ -1171,7 +1125,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             pass
         return
 
-    # --- Admin fund ---
+    # ---- Admin: add fund ----
     if awaiting == "admin_fund":
         try:
             uid_s, amt_s = text.split()
@@ -1193,7 +1147,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             pass
         return
 
-    # --- Admin deduct ---
+    # ---- Admin: deduct fund ----
     if awaiting == "admin_deduct":
         try:
             uid_s, amt_s = text.split()
@@ -1206,7 +1160,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await reply_rich(update.message, f"✅ Deducted ₹{removed} from `{uid}`. New balance: `{new_bal}`")
         return
 
-    # --- Admin broadcast ---
+    # ---- Admin: broadcast ----
     if awaiting == "admin_broadcast":
         context.user_data["awaiting"] = None
         chats = set(context.bot_data.get("known_chats", set())) | set(context.bot_data.get("credits_store", {}).keys())
@@ -1226,25 +1180,21 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await reply_rich(update.message, f"📢 Broadcast done. Sent: {sent} | Failed: {failed}")
         return
 
-    # --- Admin channel ---
-    if awaiting == "admin_channel":
-        context.user_data["awaiting"] = None
-        ch = text.strip()
-        if ch not in context.bot_data.setdefault("force_channels", []):
-            context.bot_data["force_channels"].append(ch)
-            save_persistent_data(context)
-        await reply_rich(update.message, f"✅ Channel `{ch}` added to force-join list.")
-        return
-
-    # --- Admin video awaiting (user sent text instead of video) ---
+    # ---- Admin: video awaiting text ----
     if awaiting == "admin_video":
         await reply_rich(update.message, "⚠️ Please send a *video* file (MP4), not text.")
         return
 
-    # Fallback
     await reply_rich(update.message, "🤖 Please use the menu buttons or send /start to begin.")
 
-# ---------- Media handler ----------
+async def _shop_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "🔌 *API Shop* — Choose an API:",
+        reply_markup=build_shop_inline(),
+        parse_mode="Markdown",
+    )
+
+# ==================== MEDIA HANDLER ====================
 async def media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
@@ -1267,15 +1217,17 @@ async def media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "Users will now see it when they tap *📺 How to Buy*."
     )
 
-# ---------- Track chat ----------
-def track_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat = update.effective_chat
-    if chat:
-        known = context.bot_data.setdefault("known_chats", set())
-        if chat.id not in known:
-            known.add(chat.id)
+# ==================== SHOP COMMAND ====================
+async def shop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    track_chat(update, context)
+    await _shop_menu(update, context)
 
-# ---------- Expiry watcher ----------
+async def fund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await add_fund_cmd(update, context)
+
+# ==================== EXPIRY WATCHER ====================
 async def expiry_watcher(app) -> None:
     while True:
         await asyncio.sleep(300)
@@ -1306,46 +1258,78 @@ async def expiry_watcher(app) -> None:
                     except Exception:
                         pass
             if changed:
-                try:
-                    payload = {
-                        "credits": {str(uid): r for uid, r in app.bot_data.get("credits_store", {}).items()},
-                        "processed_payments": list(app.bot_data.get("processed_payments", set())),
-                        "force_channels": list(app.bot_data.get("force_channels", [])),
-                        "known_chats": list(app.bot_data.get("known_chats", set())),
-                        "cloned_bots": app.bot_data.get("cloned_bots", {}),
-                        "verified_contacts": app.bot_data.get("verified_contacts", {}),
-                        "api_keys": keys,
-                        "orders": app.bot_data.get("orders", []),
-                        "reseller_users": list(app.bot_data.get("reseller_users", [])),
-                        "buy_video_file_id": app.bot_data.get("buy_video_file_id"),
-                        "log_group_id": app.bot_data.get("log_group_id"),
-                        "clone_bio": str(app.bot_data.get("clone_bio", "")),
-                        "clone_description": str(app.bot_data.get("clone_description", "")),
-                        "welcome_config": app.bot_data.get("welcome_config", _default_event_config(DEFAULT_WELCOME_PROMPT)),
-                        "leave_config": app.bot_data.get("leave_config", _default_event_config(DEFAULT_LEAVE_PROMPT)),
-                    }
-                    _atomic_write_json(DATA_FILE_PATH, payload)
-                except Exception:
-                    pass
+                save_bot_data(app.bot_data)
         except asyncio.CancelledError:
             return
         except Exception as exc:
             logger.warning("Watcher error: %s", exc)
 
-# ---------- Command shortcuts ----------
-async def shop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
-        return
-    await update.message.reply_text(
-        "🔌 *API Shop* — Choose an API:",
-        reply_markup=build_shop_inline(),
-        parse_mode="Markdown",
-    )
+# ==================== WEB SERVER (RAILWAY) ====================
+async def handle_health(request):
+    return web.Response(text="VERNEX Bot is running ✅")
 
-async def fund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await add_fund_cmd(update, context)
+async def handle_api(request):
+    tool_key = request.match_info["tool_key"]
+    key = request.query.get("key")
+    query = request.query.get("query", "")
+    if not key:
+        return web.json_response({"error": "missing key"}, status=401)
 
-# ---------- Main ----------
+    bot_data = GLOBAL_BOT_DATA
+    keys = bot_data.get("api_keys", {})
+    entry = keys.get(key)
+    if not entry:
+        return web.json_response({"error": "invalid key"}, status=403)
+    if not entry.get("active"):
+        return web.json_response({"error": "inactive key"}, status=403)
+
+    exp = entry.get("expires_at")
+    if exp:
+        try:
+            if datetime.fromisoformat(exp) <= datetime.now(timezone.utc):
+                entry["active"] = False
+                save_bot_data(bot_data)
+                return web.json_response({"error": "key expired"}, status=403)
+        except Exception:
+            pass
+
+    if tool_key not in TOOLS:
+        return web.json_response({"error": "unknown tool"}, status=404)
+    if entry.get("tool_key") != tool_key:
+        return web.json_response({"error": "key does not match tool"}, status=403)
+
+    # Increment hits
+    entry["hits"] = int(entry.get("hits", 0)) + 1
+    save_bot_data(bot_data)
+
+    # Proxy to upstream
+    _, endpoint, param_name, extra, _ = TOOLS[tool_key]
+    url = f"{BASE_URL}/{endpoint}"
+    params = {"key": API_KEY, param_name: query}
+    params.update(extra)
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=25)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, params=params) as resp:
+                content = await resp.read()
+                ctype = resp.headers.get("Content-Type", "application/json")
+                return web.Response(body=content, status=resp.status, content_type=ctype)
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+
+async def start_webserver():
+    web_app = web.Application()
+    web_app.router.add_get("/", handle_health)
+    web_app.router.add_get("/api/v1/{tool_key}", handle_api)
+    port = int(os.environ.get("PORT", 8080))
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info(f"Web server listening on 0.0.0.0:{port}")
+
+# ==================== POST INIT ====================
 async def post_init(app) -> None:
     try:
         await app.bot.set_my_commands([
@@ -1359,29 +1343,29 @@ async def post_init(app) -> None:
         ])
         await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     except Exception as exc:
-        logger.warning("post_init: %s", exc)
+        logger.warning("post_init commands: %s", exc)
+
+    # Start web server (health check + API proxy) so Railway doesn't 502
+    asyncio.create_task(start_webserver())
+    # Start expiry watcher
     asyncio.create_task(expiry_watcher(app))
 
+# ==================== MAIN ====================
 async def main() -> None:
+    global GLOBAL_BOT_DATA
+
+    data = load_persistent_data()
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
 
-    # Load persistent data into bot_data
-    data = load_persistent_data()
-    app.bot_data["credits_store"]      = {int(k): v for k, v in data.get("credits", {}).items()}
-    app.bot_data["processed_payments"] = set(data.get("processed_payments", []))
-    app.bot_data["force_channels"]     = data.get("force_channels", [])
-    app.bot_data["known_chats"]        = set(data.get("known_chats", []))
-    app.bot_data["cloned_bots"]        = data.get("cloned_bots", {})
-    app.bot_data["verified_contacts"]  = data.get("verified_contacts", {})
-    app.bot_data["api_keys"]           = data.get("api_keys", {})
-    app.bot_data["orders"]             = data.get("orders", [])
-    app.bot_data["reseller_users"]     = data.get("reseller_users", [])
-    app.bot_data["buy_video_file_id"]  = data.get("buy_video_file_id")
-    app.bot_data["log_group_id"]       = data.get("log_group_id")
-    app.bot_data["clone_bio"]          = data.get("clone_bio", "")
-    app.bot_data["clone_description"]  = data.get("clone_description", "")
-    app.bot_data["welcome_config"]     = data.get("welcome_config", _default_event_config(DEFAULT_WELCOME_PROMPT))
-    app.bot_data["leave_config"]       = data.get("leave_config", _default_event_config(DEFAULT_LEAVE_PROMPT))
+    app.bot_data["credits_store"] = data["credits_store"]
+    app.bot_data["processed_payments"] = data["processed_payments"]
+    app.bot_data["api_keys"] = data["api_keys"]
+    app.bot_data["orders"] = data["orders"]
+    app.bot_data["reseller_users"] = data["reseller_users"]
+    app.bot_data["buy_video_file_id"] = data["buy_video_file_id"]
+    app.bot_data["known_chats"] = data["known_chats"]
+
+    GLOBAL_BOT_DATA = app.bot_data  # shared with web server
 
     # Commands
     app.add_handler(CommandHandler("start",   start_cmd))
@@ -1392,15 +1376,15 @@ async def main() -> None:
     app.add_handler(CommandHandler("help",    help_cmd))
     app.add_handler(CommandHandler("admin",   admin_cmd))
 
-    # Callbacks (order matters)
+    # Callbacks
     app.add_handler(CallbackQueryHandler(shop_callback,     pattern=r"^shop:"))
     app.add_handler(CallbackQueryHandler(reseller_callback, pattern=r"^reseller:buy$"))
     app.add_handler(CallbackQueryHandler(admin_callback,    pattern=r"^adm:"))
 
-    # Media (admin video upload)
+    # Media (admin video)
     app.add_handler(MessageHandler(filters.VIDEO, media_handler))
 
-    # Text (must be last)
+    # Text (last)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
 
     logger.info("VERNEX Bot starting...")
