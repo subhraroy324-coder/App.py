@@ -1,10 +1,10 @@
 # ============================================================
-#  SHAYAN_EXPLORER · OSINT API CONTROL CENTER (v6)
-#  + All new endpoints (voter, gst, vehicle, pan, fastag...)
-#  + Music API + Enhanced Telegram Bot (24/7 polling)
+#  SHAYAN_EXPLORER · OSINT API CONTROL CENTER + MARKETPLACE BOT (v7)
+#  + Full Telegram API marketplace & reseller system
+#  + Razorpay QR payment flow + wallet + orders + admin panel
 # ============================================================
 
-import os, sqlite3, secrets, requests, threading, time, re
+import os, sqlite3, secrets, requests, threading, time, re, base64, json
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -30,27 +30,22 @@ ADMIN_USER = os.environ.get("ADMIN_USER", "vernex")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "vernex@16vx")
 SECRET_KEY = os.environ.get("SECRET_KEY", "shayan-explorer-super-secret-key")
 
-# 🔴 Upstream OSINT API (same key for ALL endpoints)
 UPSTREAM_BASE = os.environ.get("UPSTREAM_BASE", "https://ft-osint-api.duckdns.org/api").rstrip("/")
 UPSTREAM_KEY  = os.environ.get("UPSTREAM_KEY", "explorer16")
-
-# Music API (different provider)
 MUSIC_API_BASE = os.environ.get("MUSIC_API_BASE", "https://music-downoader-api.froxtdevil.workers.dev").rstrip("/")
 
 BRAND = os.environ.get("BRAND", "SHAYAN_EXPLORER")
 TELEGRAM_CONTACT = os.environ.get("TELEGRAM_CONTACT", "asgardx5").strip().lstrip("@")
 TELEGRAM_URL = f"https://t.me/{TELEGRAM_CONTACT}"
 
-HARDCODED_BOT_TOKEN = "9017352035:AAE7cyFPnM0N30zQHv7DC4O5pBnD-1XJ1Lo"
+# ✅ NO HARDCODED BOT TOKEN — configured via web admin / env vars
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", JSON_SORT_KEYS=False)
 
 # ----------------------------- TOOLS ------------------------------
-# Every tool uses the same upstream base + key. Just path + params change.
 TOOLS = [
-    # --- Original tools ---
     {"id": "pk",          "label": "Phone Lookup (PK)",   "params": ["num"],             "path": "pk"},
     {"id": "number",      "label": "Number Lookup",       "params": ["num"],             "path": "number"},
     {"id": "name",        "label": "Name Lookup",         "params": ["name"],            "path": "name"},
@@ -79,22 +74,18 @@ TOOLS = [
     {"id": "tg",          "label": "Telegram Username",   "params": ["info"],            "path": "tg"},
     {"id": "tgidinfo",    "label": "Telegram ID → Num",   "params": ["id"],              "path": "tgidinfo"},
     {"id": "numleak",     "label": "Number Leak Check",   "params": ["num"],             "path": "numleak"},
-
-    # --- NEW v6 endpoints (same base + same key) ---
-    {"id": "voter",       "label": "Voter ID Lookup",     "params": ["id"],                        "path": "voter"},
-    {"id": "num2pic",     "label": "Number → Picture",    "params": ["number"],                    "path": "num2pic"},
-    {"id": "name2gstin",  "label": "Name → GSTIN",        "params": ["name"],                      "path": "name2gstin"},
-    {"id": "panadv",      "label": "PAN Advanced",        "params": ["pan"],                       "path": "panadv"},
-    {"id": "gstreturns",  "label": "GST Returns",         "params": ["gstin", "financial_year"],   "path": "gstreturns"},
-    {"id": "gstin2pan",   "label": "GSTIN → PAN",         "params": ["gstin"],                     "path": "gstin2pan"},
-    {"id": "fastag",      "label": "FASTag Info",         "params": ["vehicle"],                   "path": "fastag"},
-    {"id": "rcpdf",       "label": "RC PDF",              "params": ["vehicle"],                   "path": "rcpdf"},
-    {"id": "num2veh",     "label": "Number → Vehicle",    "params": ["num"],                       "path": "num2veh"},
-    {"id": "rcchip",      "label": "RC Chip Info",        "params": ["vehicle"],                   "path": "rcchip"},
-    {"id": "veh2",        "label": "Vehicle Info v2",     "params": ["vehicle"],                   "path": "veh2"},
-    {"id": "pantogstin",  "label": "PAN → GSTIN",         "params": ["pan"],                       "path": "pantogstin"},
-
-    # --- Music (separate provider) ---
+    {"id": "voter",       "label": "Voter ID Lookup",     "params": ["id"],              "path": "voter"},
+    {"id": "num2pic",     "label": "Number → Picture",    "params": ["number"],          "path": "num2pic"},
+    {"id": "name2gstin",  "label": "Name → GSTIN",        "params": ["name"],            "path": "name2gstin"},
+    {"id": "panadv",      "label": "PAN Advanced",        "params": ["pan"],             "path": "panadv"},
+    {"id": "gstreturns",  "label": "GST Returns",         "params": ["gstin", "financial_year"], "path": "gstreturns"},
+    {"id": "gstin2pan",   "label": "GSTIN → PAN",         "params": ["gstin"],           "path": "gstin2pan"},
+    {"id": "fastag",      "label": "FASTag Info",         "params": ["vehicle"],         "path": "fastag"},
+    {"id": "rcpdf",       "label": "RC PDF",              "params": ["vehicle"],         "path": "rcpdf"},
+    {"id": "num2veh",     "label": "Number → Vehicle",    "params": ["num"],             "path": "num2veh"},
+    {"id": "rcchip",      "label": "RC Chip Info",        "params": ["vehicle"],         "path": "rcchip"},
+    {"id": "veh2",        "label": "Vehicle Info v2",     "params": ["vehicle"],         "path": "veh2"},
+    {"id": "pantogstin",  "label": "PAN → GSTIN",         "params": ["pan"],             "path": "pantogstin"},
     {"id": "music",       "label": "Music Downloader",    "params": ["song"],            "path": "__MUSIC__"},
 ]
 TOOL_MAP = {t["id"]: t for t in TOOLS}
@@ -128,10 +119,8 @@ def init_db():
         c.executescript("""
         CREATE TABLE IF NOT EXISTS api_keys(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            key TEXT UNIQUE NOT NULL,
-            name TEXT DEFAULT '', by_name TEXT DEFAULT '',
-            tools TEXT DEFAULT 'all',
-            created_at TEXT NOT NULL, expires_at TEXT,
+            key TEXT UNIQUE NOT NULL, name TEXT DEFAULT '', by_name TEXT DEFAULT '',
+            tools TEXT DEFAULT 'all', created_at TEXT NOT NULL, expires_at TEXT,
             req_limit INTEGER DEFAULT 0, req_count INTEGER DEFAULT 0,
             status TEXT DEFAULT 'active', price REAL DEFAULT 0,
             note TEXT DEFAULT '', last_used TEXT
@@ -149,15 +138,54 @@ def init_db():
             last_login TEXT, expires_at TEXT
         );
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+
+        -- NEW: marketplace tables
+        CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER UNIQUE NOT NULL,
+            username TEXT DEFAULT '', first_name TEXT DEFAULT '',
+            wallet REAL DEFAULT 0,
+            reseller_status TEXT DEFAULT 'none',
+            created_at TEXT NOT NULL, last_active TEXT
+        );
+        CREATE TABLE IF NOT EXISTS wallet_txns(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER NOT NULL, amount REAL NOT NULL,
+            type TEXT NOT NULL, status TEXT DEFAULT 'pending',
+            razorpay_qr_id TEXT DEFAULT '', razorpay_payment_id TEXT DEFAULT '',
+            description TEXT DEFAULT '', created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS api_products(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL, description TEXT DEFAULT '',
+            endpoints TEXT DEFAULT '',
+            price_1d REAL DEFAULT 0, price_1w REAL DEFAULT 0,
+            price_1m REAL DEFAULT 0, price_3m REAL DEFAULT 0,
+            price_lt REAL DEFAULT 0,
+            status TEXT DEFAULT 'active', created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS orders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER NOT NULL, product_id INTEGER NOT NULL,
+            product_name TEXT DEFAULT '', plan TEXT NOT NULL,
+            amount REAL NOT NULL, api_key TEXT NOT NULL,
+            expires_at TEXT, status TEXT DEFAULT 'active',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS tutorials(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL, file_id TEXT NOT NULL,
+            file_type TEXT DEFAULT 'video', created_at TEXT NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_logs_key ON logs(key);
         CREATE INDEX IF NOT EXISTS idx_logs_ts  ON logs(ts);
+        CREATE INDEX IF NOT EXISTS idx_users_tg ON users(tg_id);
+        CREATE INDEX IF NOT EXISTS idx_orders_tg ON orders(tg_id);
         """)
-        try: c.execute("ALTER TABLE api_keys ADD COLUMN by_name TEXT DEFAULT ''")
-        except sqlite3.OperationalError: pass
-        try: c.execute("ALTER TABLE members ADD COLUMN expires_at TEXT")
-        except sqlite3.OperationalError: pass
         c.commit()
     finally: c.close()
+
+init_db()
 
 # ----------------------------- TIME ------------------------------
 def now_utc(): return datetime.now(timezone.utc)
@@ -227,10 +255,15 @@ def set_setting(key, value):
              (key, value if value is not None else ''))
 
 def get_bot_token():
-    return get_setting("tg_bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", "") or HARDCODED_BOT_TOKEN
+    return get_setting("tg_bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
 def get_bot_chat():    return get_setting("tg_chat_id") or os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "")
 def get_bot_secret():  return get_setting("tg_webhook_secret") or os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
 def get_public_url():  return get_setting("public_base_url") or os.environ.get("PUBLIC_BASE_URL", "")
+def get_channel_id():  return get_setting("tg_channel_id", "")
+def get_support_username(): return get_setting("support_username", TELEGRAM_CONTACT).lstrip("@")
+def get_razorpay_id(): return get_setting("razorpay_key_id", "")
+def get_razorpay_secret(): return get_setting("razorpay_key_secret", "")
+def is_maintenance(): return get_setting("maintenance_mode", "0") == "1"
 
 # ----------------------------- AUTH ------------------------------
 def admin_required(f):
@@ -268,11 +301,9 @@ def key_state(row):
     return row
 
 def _err_response(kind, title, message, advice, status_code):
-    return jsonify(
-        ok=False, error=kind, title=title, message=message, advice=advice,
-        contact=f"@{TELEGRAM_CONTACT}", contact_url=TELEGRAM_URL,
-        buy_url=TELEGRAM_URL, brand=BRAND,
-    ), status_code
+    return jsonify(ok=False, error=kind, title=title, message=message, advice=advice,
+                   contact=f"@{TELEGRAM_CONTACT}", contact_url=TELEGRAM_URL,
+                   buy_url=TELEGRAM_URL, brand=BRAND), status_code
 
 def check_key(key, tool_id):
     row = db_one("SELECT * FROM api_keys WHERE key = ?", (key,))
@@ -309,25 +340,83 @@ def log_request(key, name, tool, query, status):
               status, iso(now_utc())))
 
 # ============================================================
-#          TELEGRAM BOT (24/7 polling + commands)
+#                    RAZORPAY HELPERS
+# ============================================================
+def _rp_auth():
+    return base64.b64encode(f"{get_razorpay_id()}:{get_razorpay_secret()}".encode()).decode()
+
+def razorpay_create_qr(amount_inr, description=""):
+    if not get_razorpay_id() or not get_razorpay_secret():
+        return {"error": "Razorpay keys not configured"}
+    try:
+        r = requests.post(
+            "https://api.razorpay.com/v1/qr_codes",
+            headers={"Authorization": f"Basic {_rp_auth()}", "Content-Type": "application/json"},
+            json={
+                "type": "upi_qr",
+                "name": BRAND,
+                "usage": "single_use",
+                "fixed_amount": True,
+                "payment_amount": int(round(amount_inr * 100)),
+                "description": description or f"Wallet top-up ₹{amount_inr}",
+                "close_by": int(time.time()) + 1800,
+            }, timeout=20)
+        return r.json()
+    except Exception as e:
+        return {"error": str(e)}
+
+def razorpay_check_qr_payments(qr_id):
+    try:
+        r = requests.get(
+            f"https://api.razorpay.com/v1/qr_codes/{qr_id}/payments",
+            headers={"Authorization": f"Basic {_rp_auth()}"}, timeout=15)
+        return r.json()
+    except Exception as e:
+        return {"error": str(e)}
+
+# ============================================================
+#          TELEGRAM BOT (24/7 polling + marketplace)
 # ============================================================
 TG_STATE = {}
 TG_OFFSET = 0
+TG_POLL_RUNNING = False
 
 def _tg_api(method, **params):
     token = get_bot_token()
     if not token: return None
     try:
-        r = requests.post(f"https://api.telegram.org/bot{token}/{method}", json=params, timeout=20)
+        r = requests.post(f"https://api.telegram.org/bot{token}/{method}", json=params, timeout=25)
         return r.json()
     except Exception:
         return None
 
-def _tg_send(chat_id, text, reply_markup=None):
-    params = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+def _tg_send(chat_id, text, reply_markup=None, parse_mode="HTML"):
+    params = {"chat_id": chat_id, "text": text, "parse_mode": parse_mode,
               "disable_web_page_preview": True}
     if reply_markup: params["reply_markup"] = reply_markup
     return _tg_api("sendMessage", **params)
+
+def _tg_photo(chat_id, photo, caption=None, reply_markup=None):
+    params = {"chat_id": chat_id, "photo": photo}
+    if caption: params["caption"] = caption; params["parse_mode"] = "HTML"
+    if reply_markup: params["reply_markup"] = reply_markup
+    return _tg_api("sendPhoto", **params)
+
+def _tg_edit(chat_id, message_id, text, reply_markup=None):
+    params = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML"}
+    if reply_markup: params["reply_markup"] = reply_markup
+    return _tg_api("editMessageText", **params)
+
+def _tg_delete(chat_id, message_id):
+    return _tg_api("deleteMessage", chat_id=chat_id, message_id=message_id)
+
+def _tg_answer_cb(cb_id, text="", show_alert=False):
+    return _tg_api("answerCallbackQuery", callback_query_id=cb_id, text=text, show_alert=show_alert)
+
+def _tg_video(chat_id, file_id, caption=None):
+    params = {"chat_id": chat_id, "video": file_id}
+    if caption: params["caption"] = caption; params["parse_mode"] = "HTML"
+    return _tg_api("sendVideo", **params)
 
 def _gen_password(n=12):
     alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
@@ -339,15 +428,98 @@ def _public_base():
 def _fmt_duration(td):
     if not td: return "never"
     total = int(td.total_seconds())
-    days = total // 86400
-    hours = (total % 86400) // 3600
-    mins = (total % 3600) // 60
+    days = total // 86400; hours = (total % 86400) // 3600; mins = (total % 3600) // 60
     parts = []
     if days: parts.append(f"{days}d")
     if hours: parts.append(f"{hours}h")
     if mins and not days: parts.append(f"{mins}m")
     return " ".join(parts) or f"{total}s"
 
+# ---------------------- User helpers ------------------------------
+def ensure_user(tg_id, username="", first_name=""):
+    row = db_one("SELECT * FROM users WHERE tg_id = ?", (tg_id,))
+    if not row:
+        db_write("INSERT INTO users(tg_id,username,first_name,wallet,reseller_status,created_at) VALUES (?,?,?,0,'none',?)",
+                 (tg_id, username or "", first_name or "", iso(now_utc())))
+        row = db_one("SELECT * FROM users WHERE tg_id = ?", (tg_id,))
+    else:
+        db_write("UPDATE users SET username=?, first_name=?, last_active=? WHERE tg_id=?",
+                 (username or row["username"], first_name or row["first_name"],
+                  iso(now_utc()), tg_id))
+    return row
+
+def notify_channel(tg_id, username, product_name, amount, wallet_balance, api_key):
+    ch = get_channel_id().strip()
+    if not ch: return
+    text = (
+        f"🛒 <b>NEW API PURCHASE</b>\n\n"
+        f"👤 <b>User:</b> @{username or 'N/A'} (<code>{tg_id}</code>)\n"
+        f"📦 <b>API:</b> {product_name}\n"
+        f"💰 <b>Amount Paid:</b> ₹{amount}\n"
+        f"💳 <b>Wallet Balance:</b> ₹{wallet_balance}\n"
+        f"🔑 <b>Key:</b> <code>{api_key}</code>\n"
+        f"⏰ <b>Time:</b> {now_utc().strftime('%d %b %Y · %H:%M UTC')}"
+    )
+    try:
+        _tg_send(ch, text)
+    except Exception:
+        pass
+
+# ---------------------- Keyboards --------------------------------
+def main_menu_kb():
+    return {"inline_keyboard": [
+        [{"text": "🛒 API Shop", "callback_data": "shop"}, {"text": "👤 My Profile", "callback_data": "profile"}],
+        [{"text": "📦 My Order", "callback_data": "orders"}, {"text": "💰 My Wallet", "callback_data": "wallet"}],
+        [{"text": "💳 Add Fund", "callback_data": "addfund"}, {"text": "📖 How to Purchase", "callback_data": "howto"}],
+        [{"text": "🎬 Purchase Tutorial", "callback_data": "tutorial"}, {"text": "🆘 Help & Support", "callback_data": "support"}],
+        [{"text": "💼 Become a Reseller", "callback_data": "reseller"}],
+    ]}
+
+def back_kb(target="menu"):
+    return {"inline_keyboard": [[{"text": "« Back to Menu", "callback_data": target}]]}
+
+def shop_kb():
+    products = db_fetch("SELECT * FROM api_products WHERE status='active' ORDER BY id DESC")
+    kb = []
+    if not products:
+        kb.append([{"text": "No APIs available yet", "callback_data": "menu"}])
+    else:
+        for p in products:
+            kb.append([{"text": f"📦 {p['name']}", "callback_data": f"product_{p['id']}"}])
+    kb.append([{"text": "« Back to Menu", "callback_data": "menu"}])
+    return {"inline_keyboard": kb}
+
+def product_kb(pid):
+    p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
+    if not p: return back_kb("shop")
+    kb = []
+    if p.get("price_1d"): kb.append([{"text": f"📅 1 Day — ₹{p['price_1d']}", "callback_data": f"buy_{pid}_1d"}])
+    if p.get("price_1w"): kb.append([{"text": f"📅 1 Week — ₹{p['price_1w']}", "callback_data": f"buy_{pid}_1w"}])
+    if p.get("price_1m"): kb.append([{"text": f"📅 1 Month — ₹{p['price_1m']}", "callback_data": f"buy_{pid}_1m"}])
+    if p.get("price_3m"): kb.append([{"text": f"📅 3 Months — ₹{p['price_3m']}", "callback_data": f"buy_{pid}_3m"}])
+    if p.get("price_lt"): kb.append([{"text": f"♾ Lifetime — ₹{p['price_lt']}", "callback_data": f"buy_{pid}_lt"}])
+    kb.append([{"text": "« Back to API Shop", "callback_data": "shop"}])
+    return {"inline_keyboard": kb}
+
+# ---------------------- Text constants ---------------------------
+WELCOME_TEXT = (
+    "🔥 <b>Welcome to SHAYAN_EXPLORER API Store!</b>\n\n"
+    "👋 Choose an option below to continue:"
+)
+
+HOWTO_TEXT = (
+    "📖 <b>HOW TO PURCHASE AN API</b>\n\n"
+    "1️⃣ Go to <b>💳 Add Fund</b> and add money to your wallet.\n"
+    "2️⃣ Pay via the QR code shown (Razorpay / UPI).\n"
+    "3️⃣ Once payment is received, your wallet is credited automatically.\n"
+    "4️⃣ Go to <b>🛒 API Shop</b> → choose the API → choose a plan.\n"
+    "5️⃣ Confirm the purchase — the system deducts from your wallet.\n"
+    "6️⃣ You'll receive the <b>API Key</b>, <b>Base URL</b> and <b>Expiry</b> instantly.\n\n"
+    "✅ Every API comes with <b>5000 requests</b>.\n"
+    "📞 Need help? Tap <b>🆘 Help & Support</b>."
+)
+
+# ---------------------- Helpers ----------------------------------
 def _create_member(username, password, duration_str):
     username = (username or "").strip()
     if len(username) < 3 or len(username) > 30 or not all(c.isalnum() or c in "-_." for c in username):
@@ -358,8 +530,7 @@ def _create_member(username, password, duration_str):
     if not td:
         return False, "❌ Invalid duration. Use e.g. <code>1s</code>, <code>30m</code>, <code>2h</code>, <code>7d</code>, <code>1y</code>."
     expires_at = iso(now_utc() + td)
-    if not password:
-        password = _gen_password(12)
+    if not password: password = _gen_password(12)
     db_write("INSERT INTO members(username,password_hash,name,created_at,status,created_by,expires_at) VALUES(?,?,?,?,?,?,?)",
              (username, generate_password_hash(password), username, iso(now_utc()),
               "active", "telegram", expires_at))
@@ -375,136 +546,500 @@ def _create_member(username, password, duration_str):
     )
     return True, text
 
-def _tg_reply(chat_id, text):
-    return _tg_send(chat_id, text)
+# ---------------------- Buy / Purchase ---------------------------
+PLAN_DAYS = {"1d": 1, "1w": 7, "1m": 30, "3m": 90, "lt": 36500}
+PLAN_LABEL = {"1d": "1 Day", "1w": "1 Week", "1m": "1 Month", "3m": "3 Months", "lt": "Lifetime"}
 
+def handle_buy(chat_id, message_id, tg_id, pid, plan):
+    p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
+    if not p:
+        _tg_answer_cb(message_id, "Product not found", True); return
+    price_map = {"1d": p["price_1d"], "1w": p["price_1w"], "1m": p["price_1m"],
+                 "3m": p["price_3m"], "lt": p["price_lt"]}
+    price = float(price_map.get(plan, 0) or 0)
+    if price <= 0:
+        _tg_answer_cb(message_id, "This plan is not available", True); return
+
+    user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    if not user:
+        _tg_answer_cb(message_id, "User error", True); return
+
+    is_reseller = (user["reseller_status"] == "approved")
+    final_price = price * 0.5 if is_reseller else price
+    if user["wallet"] < final_price:
+        _tg_answer_cb(message_id, "Insufficient balance", True)
+        _tg_edit(chat_id, message_id,
+                 f"❌ <b>Insufficient Wallet Balance</b>\n\n"
+                 f"💰 Your balance: <b>₹{user['wallet']:.2f}</b>\n"
+                 f"🛒 Required: <b>₹{final_price:.2f}</b>\n\n"
+                 f"➡️ Please add funds first.",
+                 {"inline_keyboard": [[{"text": "💳 Add Fund", "callback_data": "addfund"}],
+                                       [{"text": "« Back", "callback_data": "menu"}]]})
+        return
+
+    # Deduct wallet
+    new_balance = round(user["wallet"] - final_price, 2)
+    db_write("UPDATE users SET wallet=? WHERE tg_id=?", (new_balance, tg_id))
+    db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,description,created_at) VALUES (?,?,?,?,?,?)",
+             (tg_id, final_price, "deduct", "success", f"Purchase: {p['name']} ({PLAN_LABEL[plan]})", iso(now_utc())))
+
+    # Create API key
+    key = "FT-" + secrets.token_hex(10).upper()
+    days = PLAN_DAYS[plan]
+    expires_at = iso(now_utc() + timedelta(days=days)) if plan != "lt" else None
+    db_write("INSERT INTO api_keys(key,name,by_name,tools,created_at,expires_at,req_limit,req_count,status,price,note) VALUES (?,?,?,?,?,?,5000,0,'active',?,?)",
+             (key, user["username"] or str(tg_id), p["name"],
+              p["endpoints"] if p.get("endpoints") else "all",
+              iso(now_utc()), expires_at, final_price,
+              f"Marketplace order · {p['name']} ({PLAN_LABEL[plan]})"))
+
+    # Create order
+    db_write("INSERT INTO orders(tg_id,product_id,product_name,plan,amount,api_key,expires_at,status,created_at) VALUES (?,?,?,?,?,?,?,'active',?)",
+             (tg_id, pid, p["name"], plan, final_price, key, expires_at, iso(now_utc())))
+
+    # Notify channel
+    notify_channel(tg_id, user.get("username", ""), p["name"], final_price, new_balance, key)
+
+    exp_str = parse_iso(expires_at).strftime("%d %b %Y · %H:%M UTC") if expires_at else "Lifetime"
+    base_url = _public_base()
+    _tg_edit(chat_id, message_id,
+             f"✅ <b>PURCHASE SUCCESSFUL!</b>\n\n"
+             f"📦 <b>API:</b> {p['name']}\n"
+             f"📅 <b>Plan:</b> {PLAN_LABEL[plan]}\n"
+             f"💰 <b>Paid:</b> ₹{final_price:.2f}\n"
+             f"💳 <b>New Wallet Balance:</b> ₹{new_balance:.2f}\n\n"
+             f"🔑 <b>API Key:</b>\n<code>{key}</code>\n\n"
+             f"🌐 <b>Base URL:</b>\n<code>{base_url}/api/</code>\n\n"
+             f"⏰ <b>Expires:</b> {exp_str}\n"
+             f"📊 <b>Limit:</b> 5000 requests\n\n"
+             f"<i>Save this key — it will also appear in 📦 My Order.</i>",
+             {"inline_keyboard": [
+                 [{"text": "📦 My Orders", "callback_data": "orders"}],
+                 [{"text": "🏠 Main Menu", "callback_data": "menu"}]
+             ]})
+
+# ---------------------- Add Fund flow ----------------------------
+def start_addfund(chat_id, message_id, tg_id):
+    if not get_razorpay_id() or not get_razorpay_secret():
+        _tg_edit(chat_id, message_id,
+                 "⚠️ <b>Payment gateway not configured.</b>\n\n"
+                 "Please contact support.",
+                 back_kb("menu")); return
+    TG_STATE[tg_id] = {"step": "awaiting_fund_amount"}
+    _tg_edit(chat_id, message_id,
+             "💳 <b>ADD FUND TO WALLET</b>\n\n"
+             "Please enter the amount in ₹ (minimum ₹1):\n\n"
+             "<i>Example: <code>100</code></i>",
+             {"inline_keyboard": [[{"text": "« Cancel", "callback_data": "menu"}]]})
+
+def handle_fund_amount(chat_id, tg_id, text):
+    try:
+        amt = float(text.replace("₹", "").replace(",", "").strip())
+    except Exception:
+        _tg_send(chat_id, "❌ Invalid amount. Send a number like <code>100</code>.")
+        return
+    if amt < 1:
+        _tg_send(chat_id, "❌ Minimum amount is ₹1."); return
+    if amt > 100000:
+        _tg_send(chat_id, "❌ Maximum amount is ₹100000."); return
+
+    TG_STATE.pop(tg_id, None)
+    _tg_send(chat_id, f"⏳ Generating QR for ₹{amt:.2f}...")
+
+    qr = razorpay_create_qr(amt, f"Wallet top-up for {tg_id}")
+    if not qr or "error" in qr or "image_url" not in qr:
+        _tg_send(chat_id, f"❌ Failed to create QR: {qr.get('error', 'unknown error') if isinstance(qr, dict) else qr}")
+        return
+
+    qr_id = qr["id"]
+    image_url = qr["image_url"]
+
+    db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,razorpay_qr_id,description,created_at) VALUES (?,?,?,?,?,?,?)",
+             (tg_id, amt, "add", "pending", qr_id, f"Wallet top-up ₹{amt}", iso(now_utc())))
+
+    msg = _tg_photo(chat_id, image_url,
+                    caption=(f"💳 <b>Scan & Pay ₹{amt:.2f}</b>\n\n"
+                             f"📱 UPI QR Code — supported by all UPI apps\n"
+                             f"⏰ Valid for 30 minutes\n\n"
+                             f"<i>Your wallet will be credited automatically once payment is confirmed.</i>"),
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "menu"}]]})
+    if not msg or not msg.get("ok"):
+        return
+    sent_mid = msg["result"]["message_id"]
+
+    # Start background poller
+    t = threading.Thread(target=poll_qr_payment, args=(chat_id, sent_mid, qr_id, amt, tg_id), daemon=True)
+    t.start()
+
+def poll_qr_payment(chat_id, message_id, qr_id, amount, tg_id):
+    for _ in range(100):  # ~5 minutes
+        time.sleep(3)
+        res = razorpay_check_qr_payments(qr_id)
+        if not res or "error" in res: continue
+        items = res.get("items") or []
+        if items:
+            payment_id = items[0].get("id", "")
+            paid_amt = items[0].get("amount", 0) / 100.0
+            # Credit wallet
+            user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+            new_bal = round((user["wallet"] if user else 0) + paid_amt, 2)
+            db_write("UPDATE users SET wallet=? WHERE tg_id=?", (new_bal, tg_id))
+            db_write("UPDATE wallet_txns SET status='success', razorpay_payment_id=? WHERE razorpay_qr_id=?",
+                     (payment_id, qr_id))
+            _tg_delete(chat_id, message_id)
+            _tg_send(chat_id,
+                     f"✅ <b>Payment Successful!</b>\n\n"
+                     f"💰 <b>Added:</b> ₹{paid_amt:.2f}\n"
+                     f"💳 <b>New Balance:</b> ₹{new_bal:.2f}\n"
+                     f"🧾 <b>Payment ID:</b> <code>{payment_id}</code>\n\n"
+                     f"<i>Thank you! You can now buy APIs from 🛒 API Shop.</i>",
+                     {"inline_keyboard": [
+                         [{"text": "🛒 API Shop", "callback_data": "shop"}],
+                         [{"text": "🏠 Main Menu", "callback_data": "menu"}]
+                     ]})
+            return
+    # Timeout — mark failed & delete QR
+    db_write("UPDATE wallet_txns SET status='failed' WHERE razorpay_qr_id=?", (qr_id,))
+    try: _tg_delete(chat_id, message_id)
+    except Exception: pass
+    _tg_send(chat_id, "⏰ QR expired. Tap <b>💳 Add Fund</b> to try again.",
+             {"inline_keyboard": [[{"text": "💳 Add Fund", "callback_data": "addfund"}],
+                                   [{"text": "🏠 Main Menu", "callback_data": "menu"}]]})
+
+# ---------------------- Menu views -------------------------------
+def show_profile(chat_id, message_id, tg_id):
+    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    if not u: return
+    active = db_one("SELECT COUNT(*) c FROM orders WHERE tg_id=? AND status='active'", (tg_id,))["c"]
+    expired = db_one("SELECT COUNT(*) c FROM orders WHERE tg_id=? AND status='expired'", (tg_id,))["c"]
+    text = (
+        f"👤 <b>MY PROFILE</b>\n\n"
+        f"🆔 <b>Telegram ID:</b> <code>{u['tg_id']}</code>\n"
+        f"📛 <b>Username:</b> @{u['username'] or 'N/A'}\n"
+        f"👋 <b>Name:</b> {u['first_name'] or 'N/A'}\n"
+        f"💼 <b>Reseller:</b> {'✅ Approved' if u['reseller_status']=='approved' else ('⏳ Pending' if u['reseller_status']=='pending' else '❌ No')}\n"
+        f"💰 <b>Wallet:</b> ₹{u['wallet']:.2f}\n"
+        f"🟢 <b>Active Orders:</b> {active}\n"
+        f"🔴 <b>Expired Orders:</b> {expired}\n"
+        f"📅 <b>Joined:</b> {u['created_at'][:10]}"
+    )
+    _tg_edit(chat_id, message_id, text, back_kb("menu"))
+
+def show_orders(chat_id, message_id, tg_id):
+    orders = db_fetch("SELECT * FROM orders WHERE tg_id=? ORDER BY id DESC LIMIT 20", (tg_id,))
+    if not orders:
+        _tg_edit(chat_id, message_id,
+                 "📦 <b>MY ORDERS</b>\n\nYou haven't purchased any API yet.",
+                 {"inline_keyboard": [
+                     [{"text": "🛒 API Shop", "callback_data": "shop"}],
+                     [{"text": "« Back to Menu", "callback_data": "menu"}]
+                 ]}); return
+    lines = ["📦 <b>MY ORDERS</b>\n"]
+    for o in orders:
+        exp = parse_iso(o["expires_at"])
+        exp_s = exp.strftime("%d %b %Y") if exp else "Lifetime"
+        is_exp = (exp and now_utc() >= exp)
+        status = "🔴 EXPIRED" if is_exp else "🟢 ACTIVE"
+        lines.append(
+            f"\n<b>#{o['id']} · {o['product_name']}</b>\n"
+            f"   📅 {PLAN_LABEL.get(o['plan'], o['plan'])} · ₹{o['amount']:.2f}\n"
+            f"   {status} · exp {exp_s}\n"
+            f"   🔑 <code>{o['api_key']}</code>"
+        )
+    _tg_edit(chat_id, message_id, "\n".join(lines), back_kb("menu"))
+
+def show_wallet(chat_id, message_id, tg_id):
+    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    if not u: return
+    total_dep = db_one("SELECT COALESCE(SUM(amount),0) s FROM wallet_txns WHERE tg_id=? AND type='add' AND status='success'", (tg_id,))["s"]
+    total_spend = db_one("SELECT COALESCE(SUM(amount),0) s FROM wallet_txns WHERE tg_id=? AND type='deduct' AND status='success'", (tg_id,))["s"]
+    success_cnt = db_one("SELECT COUNT(*) c FROM wallet_txns WHERE tg_id=? AND status='success'", (tg_id,))["c"]
+    pending_cnt = db_one("SELECT COUNT(*) c FROM wallet_txns WHERE tg_id=? AND status='pending'", (tg_id,))["c"]
+    failed_cnt = db_one("SELECT COUNT(*) c FROM wallet_txns WHERE tg_id=? AND status='failed'", (tg_id,))["c"]
+
+    text = (
+        f"💰 <b>MY WALLET</b>\n\n"
+        f"💳 <b>Current Balance:</b> ₹{u['wallet']:.2f}\n"
+        f"📥 <b>Total Deposited:</b> ₹{total_dep:.2f}\n"
+        f"📤 <b>Total Spent:</b> ₹{total_spend:.2f}\n\n"
+        f"🧾 <b>Transactions:</b>\n"
+        f"   ✅ Success: {success_cnt}\n"
+        f"   ⏳ Pending: {pending_cnt}\n"
+        f"   ❌ Failed: {failed_cnt}"
+    )
+    _tg_edit(chat_id, message_id, text, {"inline_keyboard": [
+        [{"text": "💳 Add Fund", "callback_data": "addfund"},
+         {"text": "📜 History", "callback_data": "wallet_history"}],
+        [{"text": "« Back to Menu", "callback_data": "menu"}]
+    ]})
+
+def show_wallet_history(chat_id, message_id, tg_id):
+    txns = db_fetch("SELECT * FROM wallet_txns WHERE tg_id=? ORDER BY id DESC LIMIT 20", (tg_id,))
+    if not txns:
+        _tg_edit(chat_id, message_id, "📜 <b>WALLET HISTORY</b>\n\nNo transactions yet.",
+                 back_kb("wallet")); return
+    lines = ["📜 <b>WALLET HISTORY</b>\n"]
+    for t in txns:
+        emoji = "📥" if t["type"] == "add" else "📤"
+        st = {"success": "✅", "pending": "⏳", "failed": "❌"}.get(t["status"], "?")
+        amt_s = f"+₹{t['amount']:.2f}" if t["type"] == "add" else f"-₹{t['amount']:.2f}"
+        lines.append(f"{emoji} {st} <b>{amt_s}</b> · {t['created_at'][:16].replace('T',' ')}\n   {t['description']}")
+    _tg_edit(chat_id, message_id, "\n".join(lines), back_kb("wallet"))
+
+def show_support(chat_id, message_id):
+    sup = get_support_username()
+    text = (
+        f"🆘 <b>HELP & SUPPORT</b>\n\n"
+        f"For any assistance, contact our support team:\n\n"
+        f"📞 <b>Support:</b> @{sup}\n\n"
+        f"<i>Tap the button below to open a chat.</i>"
+    )
+    _tg_edit(chat_id, message_id, text, {"inline_keyboard": [
+        [{"text": "💬 Contact Support", "url": f"https://t.me/{sup}"}],
+        [{"text": "« Back to Menu", "callback_data": "menu"}]
+    ]})
+
+def show_tutorial(chat_id, message_id):
+    rows = db_fetch("SELECT * FROM tutorials ORDER BY id DESC LIMIT 5")
+    if not rows:
+        _tg_edit(chat_id, message_id,
+                 "🎬 <b>PURCHASE TUTORIAL</b>\n\nNo tutorial uploaded yet. Please contact support.",
+                 back_kb("menu")); return
+    _tg_edit(chat_id, message_id,
+             "🎬 <b>PURCHASE TUTORIAL</b>\n\nWatch the video(s) below to learn how to purchase.",
+             back_kb("menu"))
+    for r in rows[:3]:
+        try: _tg_video(chat_id, r["file_id"], caption=f"🎬 <b>{r['title']}</b>")
+        except Exception: pass
+
+def show_reseller(chat_id, message_id, tg_id):
+    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    if not u: return
+    status = u["reseller_status"]
+    if status == "approved":
+        text = (
+            "💼 <b>BECOME A RESELLER</b>\n\n"
+            "✅ <b>Your reseller status: APPROVED</b>\n\n"
+            "🎉 You get <b>50% OFF</b> on every API purchase!\n"
+            "Your discount is applied automatically at checkout."
+        )
+        kb = {"inline_keyboard": [[{"text": "🛒 API Shop", "callback_data": "shop"}],
+                                   [{"text": "« Back to Menu", "callback_data": "menu"}]]}
+    elif status == "pending":
+        text = ("💼 <b>BECOME A RESELLER</b>\n\n"
+                "⏳ <b>Your request is pending admin approval.</b>\n\n"
+                "Please wait for confirmation — you'll be notified once approved.")
+        kb = back_kb("menu")
+    else:
+        price = float(get_setting("reseller_price", "149"))
+        text = (
+            "💼 <b>BECOME A RESELLER</b>\n\n"
+            f"💰 <b>Reseller Fee:</b> ₹{price:.0f} (per month)\n\n"
+            "✨ <b>Benefits:</b>\n"
+            "   • 50% discount on every API\n"
+            "   • Resell APIs to your own customers\n"
+            "   • Priority support\n"
+            "   • Higher limits\n\n"
+            "📝 <b>How it works:</b>\n"
+            "   1️⃣ Pay the monthly fee (from wallet)\n"
+            "   2️⃣ Admin approves your request\n"
+            "   3️⃣ You get 50% OFF on all APIs\n\n"
+            "💡 The fee is charged from your wallet balance."
+        )
+        kb = {"inline_keyboard": [
+            [{"text": f"💳 Pay ₹{price:.0f} & Apply", "callback_data": "reseller_apply"}],
+            [{"text": "« Back to Menu", "callback_data": "menu"}]
+        ]}
+    _tg_edit(chat_id, message_id, text, kb)
+
+def handle_reseller_apply(chat_id, message_id, tg_id):
+    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    if not u: return
+    if u["reseller_status"] == "approved":
+        _tg_answer_cb(message_id, "Already approved", True); return
+    if u["reseller_status"] == "pending":
+        _tg_answer_cb(message_id, "Already pending", True); return
+    price = float(get_setting("reseller_price", "149"))
+    if u["wallet"] < price:
+        _tg_answer_cb(message_id, "Insufficient balance", True)
+        _tg_edit(chat_id, message_id,
+                 f"❌ <b>Insufficient Balance</b>\n\n"
+                 f"Required: ₹{price:.0f}\nWallet: ₹{u['wallet']:.2f}",
+                 back_kb("reseller")); return
+    new_bal = round(u["wallet"] - price, 2)
+    db_write("UPDATE users SET wallet=?, reseller_status='pending' WHERE tg_id=?", (new_bal, tg_id))
+    db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,description,created_at) VALUES (?,?,?,?,?,?)",
+             (tg_id, price, "deduct", "success", f"Reseller monthly fee", iso(now_utc())))
+    # Notify admin
+    admin_chat = get_bot_chat()
+    if admin_chat:
+        _tg_send(admin_chat,
+                 f"💼 <b>NEW RESELLER REQUEST</b>\n\n"
+                 f"👤 @{u['username'] or 'N/A'}\n"
+                 f"🆔 <code>{tg_id}</code>\n"
+                 f"💰 Paid: ₹{price:.0f}\n\n"
+                 f"Approve in admin panel → Resellers.")
+    _tg_edit(chat_id, message_id,
+             "✅ <b>Application submitted!</b>\n\n"
+             "The admin will review your request shortly.",
+             back_kb("menu"))
+
+# ---------------------- Update dispatcher ------------------------
 def tg_handle_update(update):
+    # ---- Callback query ----
+    if "callback_query" in update:
+        cb = update["callback_query"]
+        chat = cb["message"]["chat"]
+        chat_id = chat["id"]
+        message_id = cb["message"]["message_id"]
+        data = cb["data"]
+        user = cb["from"]
+        tg_id = user["id"]
+        ensure_user(tg_id, user.get("username", ""), user.get("first_name", ""))
+
+        if is_maintenance() and session.get("role") != "admin":
+            _tg_answer_cb(cb["id"], "🔧 Bot under maintenance", True)
+            _tg_edit(chat_id, message_id, "🔧 <b>Bot is under maintenance.</b>\n\nPlease try again later.")
+            return
+
+        if data == "menu":
+            _tg_answer_cb(cb["id"])
+            _tg_edit(chat_id, message_id, WELCOME_TEXT, main_menu_kb())
+        elif data == "shop":
+            _tg_answer_cb(cb["id"])
+            _tg_edit(chat_id, message_id, "🛒 <b>API SHOP</b>\n\nSelect an API to view plans:",
+                     shop_kb())
+        elif data == "profile":
+            _tg_answer_cb(cb["id"])
+            show_profile(chat_id, message_id, tg_id)
+        elif data == "orders":
+            _tg_answer_cb(cb["id"])
+            show_orders(chat_id, message_id, tg_id)
+        elif data == "wallet":
+            _tg_answer_cb(cb["id"])
+            show_wallet(chat_id, message_id, tg_id)
+        elif data == "wallet_history":
+            _tg_answer_cb(cb["id"])
+            show_wallet_history(chat_id, message_id, tg_id)
+        elif data == "addfund":
+            _tg_answer_cb(cb["id"])
+            start_addfund(chat_id, message_id, tg_id)
+        elif data == "howto":
+            _tg_answer_cb(cb["id"])
+            _tg_edit(chat_id, message_id, HOWTO_TEXT, back_kb("menu"))
+        elif data == "tutorial":
+            _tg_answer_cb(cb["id"])
+            show_tutorial(chat_id, message_id)
+        elif data == "support":
+            _tg_answer_cb(cb["id"])
+            show_support(chat_id, message_id)
+        elif data == "reseller":
+            _tg_answer_cb(cb["id"])
+            show_reseller(chat_id, message_id, tg_id)
+        elif data == "reseller_apply":
+            _tg_answer_cb(cb["id"])
+            handle_reseller_apply(chat_id, message_id, tg_id)
+        elif data.startswith("product_"):
+            _tg_answer_cb(cb["id"])
+            pid = int(data.split("_")[1])
+            p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
+            if not p:
+                _tg_edit(chat_id, message_id, "Product not found", back_kb("shop")); return
+            desc = p.get("description") or "No description"
+            ends = p.get("endpoints") or "all"
+            text = (
+                f"📦 <b>{p['name']}</b>\n\n"
+                f"📝 {desc}\n\n"
+                f"🔗 <b>Endpoints:</b> <code>{ends}</code>\n"
+                f"📊 <b>Limit:</b> 5000 requests\n\n"
+                f"💡 <b>Select a plan:</b>"
+            )
+            _tg_edit(chat_id, message_id, text, product_kb(pid))
+        elif data.startswith("buy_"):
+            _tg_answer_cb(cb["id"])
+            parts = data.split("_")
+            pid = int(parts[1]); plan = parts[2]
+            handle_buy(chat_id, message_id, tg_id, pid, plan)
+        else:
+            _tg_answer_cb(cb["id"])
+        return
+
+    # ---- Message ----
     msg = update.get("message") or update.get("edited_message")
     if not msg: return
     chat = msg.get("chat") or {}
     chat_id = chat.get("id")
     text = (msg.get("text") or "").strip()
-    if not chat_id or not text: return
+    user = msg.get("from") or {}
+    tg_id = user.get("id")
+    if not chat_id or not tg_id: return
+    ensure_user(tg_id, user.get("username", ""), user.get("first_name", ""))
 
-    allowed_chat = get_bot_chat().strip()
-    if allowed_chat and str(chat_id) != allowed_chat:
-        _tg_reply(chat_id, "⛔ <b>Unauthorized.</b>\nOnly the configured admin can use this bot.")
-        return
-
+    # Admin restriction for admin commands
     low = text.lower()
     if "@" in low: low = low.split("@")[0]
 
-    if low in ("/start", "/help"):
-        _tg_reply(chat_id,
-            "🤖 <b>SHAYAN_EXPLORER · Member Bot</b>\n\n"
-            "<b>Commands:</b>\n"
-            "<code>/generate_key [password] [username] [time]</code>\n"
-            "  → one-line creation\n"
-            "<code>/generatekey</code>\n"
-            "  → step-by-step wizard\n"
-            "<code>/listmembers</code> — show latest members\n"
-            "<code>/cancel</code> — cancel current flow\n\n"
-            "<b>Time formats:</b> <code>30s</code> <code>5m</code> <code>2h</code> <code>7d</code> <code>1y</code>\n\n"
-            "<b>Examples:</b>\n"
-            "<code>/generate_key vernex@16vx john 1d</code>\n"
-            "<code>/generate_key vernex@16vx alice 2h</code>\n\n"
-            "<i>Creates login credentials for your website members.</i>")
-        return
+    allowed_chat = get_bot_chat().strip()
+    is_admin_chat = (allowed_chat and str(chat_id) == allowed_chat)
 
-    if low == "/cancel":
-        TG_STATE.pop(chat_id, None)
-        _tg_reply(chat_id, "❌ Cancelled.")
-        return
-
-    if low == "/listmembers":
-        rows = db_fetch("SELECT username,name,status,created_at,expires_at FROM members ORDER BY id DESC LIMIT 10")
-        if not rows:
-            _tg_reply(chat_id, "No members yet. Send /generatekey")
+    # Admin-only commands
+    if low in ("/generate_key", "/generate_key ") or low.startswith("/generate_key "):
+        if not is_admin_chat and not (allowed_chat == ""):
             return
-        lines = ["<b>Last 10 members:</b>\n"]
-        for r in rows:
-            exp = parse_iso(r["expires_at"])
-            exp_s = exp.strftime("%d %b %Y") if exp else "never"
-            lines.append(f"• <code>{r['username']}</code> · {r['status']} · exp {exp_s}")
-        _tg_reply(chat_id, "\n".join(lines))
-        return
-
-    if low.startswith("/generate_key"):
         parts = text.split()
         if len(parts) < 4:
-            _tg_reply(chat_id,
-                "❗ <b>Usage:</b> <code>/generate_key [password] [username] [time]</code>\n\n"
-                "Example:\n"
-                "<code>/generate_key vernex@16vx john 1d</code>\n\n"
-                "Time: <code>1s</code> <code>5m</code> <code>2h</code> <code>7d</code> <code>1y</code>")
+            _tg_send(chat_id, "❗ Usage: <code>/generate_key [password] [username] [time]</code>")
             return
-        password = parts[1]
-        username = parts[2]
-        duration = parts[3]
-        if password != ADMIN_PASS:
-            _tg_reply(chat_id, "❌ <b>Wrong admin password.</b>")
+        if parts[1] != ADMIN_PASS:
+            _tg_send(chat_id, "❌ Wrong admin password."); return
+        ok, m = _create_member(parts[2], "", parts[3])
+        _tg_send(chat_id, m); return
+    if low == "/listmembers" and is_admin_chat:
+        rows = db_fetch("SELECT username,status,expires_at FROM members ORDER BY id DESC LIMIT 10")
+        if not rows: _tg_send(chat_id, "No members yet."); return
+        lines = ["<b>Members:</b>"]
+        for r in rows:
+            exp = parse_iso(r["expires_at"]); exp_s = exp.strftime("%d %b %Y") if exp else "never"
+            lines.append(f"• <code>{r['username']}</code> · {r['status']} · exp {exp_s}")
+        _tg_send(chat_id, "\n".join(lines)); return
+    if low == "/cancel":
+        TG_STATE.pop(tg_id, None); _tg_send(chat_id, "❌ Cancelled."); return
+
+    # /start — fire emoji auto-delete then menu
+    if low in ("/start", "/menu", "/help"):
+        if is_maintenance() and not is_admin_chat:
+            _tg_send(chat_id, "🔧 <b>Bot is under maintenance.</b>\n\nPlease try again later.")
             return
-        if not parse_duration(duration):
-            _tg_reply(chat_id, "❌ Invalid duration. Use <code>1s</code> <code>30m</code> <code>2h</code> <code>7d</code> <code>1y</code>.")
-            return
-        ok, message = _create_member(username, "", duration)
-        _tg_reply(chat_id, message)
+        fire = _tg_send(chat_id, "🔥")
+        time.sleep(1.2)
+        if fire and fire.get("ok"):
+            try: _tg_delete(chat_id, fire["result"]["message_id"])
+            except Exception: pass
+        _tg_send(chat_id, WELCOME_TEXT, main_menu_kb())
         return
 
-    if low in ("/generatekey", "/generate"):
-        TG_STATE[chat_id] = {"step": "password", "data": {}}
-        _tg_reply(chat_id,
-            "🔐 <b>Step 1/3 · Admin Password</b>\n\n"
-            "Send your <b>admin password</b>:\n"
-            "(or send /cancel)")
+    # Admin upload tutorial video
+    if is_admin_chat and msg.get("video"):
+        file_id = msg["video"]["file_id"]
+        caption = msg.get("caption") or "Purchase Tutorial"
+        db_write("INSERT INTO tutorials(title,file_id,file_type,created_at) VALUES (?,?,?,?)",
+                 (caption[:80], file_id, "video", iso(now_utc())))
+        _tg_send(chat_id, "✅ <b>Tutorial video saved!</b>")
         return
 
-    state = TG_STATE.get(chat_id)
-    if not state:
-        _tg_reply(chat_id, "Unknown command. Send /help")
+    # Handle Add Fund amount input
+    state = TG_STATE.get(tg_id)
+    if state and state.get("step") == "awaiting_fund_amount":
+        handle_fund_amount(chat_id, tg_id, text)
         return
 
-    if state["step"] == "password":
-        if text != ADMIN_PASS:
-            TG_STATE.pop(chat_id, None)
-            _tg_reply(chat_id, "❌ <b>Wrong password.</b>\nStart again with /generatekey")
-            return
-        state["step"] = "username"
-        _tg_reply(chat_id,
-            "✅ <b>Password accepted.</b>\n\n"
-            "📝 <b>Step 2/3 · Username</b>\n\n"
-            "Send the <b>username</b> for the new member\n"
-            "(letters, numbers, dot, dash, underscore only):")
+    # Default — show menu
+    if is_maintenance() and not is_admin_chat:
+        _tg_send(chat_id, "🔧 <b>Bot is under maintenance.</b>")
         return
+    _tg_send(chat_id, WELCOME_TEXT, main_menu_kb())
 
-    if state["step"] == "username":
-        username = text.strip()
-        if len(username) < 3 or len(username) > 30 or not all(c.isalnum() or c in "-_." for c in username):
-            _tg_reply(chat_id, "❌ Invalid username. Use 3-30 chars: letters/numbers/-/_/.\nTry again:")
-            return
-        if db_one("SELECT id FROM members WHERE username = ?", (username,)):
-            _tg_reply(chat_id, f"❌ Username <code>{username}</code> already exists.\nSend a different one:")
-            return
-        state["data"]["username"] = username
-        state["step"] = "duration"
-        _tg_reply(chat_id,
-            "✅ <b>Username saved.</b>\n\n"
-            "⏱ <b>Step 3/3 · Duration</b>\n\n"
-            "Send how long this login should stay valid:\n"
-            "<code>1s</code> · <code>30m</code> · <code>2h</code> · <code>7d</code> · <code>1y</code>")
-        return
-
-    if state["step"] == "duration":
-        td = parse_duration(text.strip())
-        if not td:
-            _tg_reply(chat_id, "❌ Invalid duration. Use <code>1s</code> <code>30m</code> <code>2h</code> <code>7d</code> <code>1y</code>.\nTry again:")
-            return
-        username = state["data"]["username"]
-        TG_STATE.pop(chat_id, None)
-        ok, message = _create_member(username, "", text.strip())
-        _tg_reply(chat_id, message)
-        return
-
+# ---------------------- Webhook + Poller -------------------------
 @app.route("/telegram/webhook", methods=["POST"])
 def telegram_webhook():
     secret = get_bot_secret()
@@ -515,39 +1050,40 @@ def telegram_webhook():
     return ("ok", 200)
 
 def _bot_poller():
-    global TG_OFFSET
-    time.sleep(3)
+    global TG_OFFSET, TG_POLL_RUNNING
+    time.sleep(2)
     token = get_bot_token()
     if not token:
-        print("[bot] No token — poller not started.")
+        print("[bot] No token — poller NOT started. Configure in admin panel.")
         return
+    TG_POLL_RUNNING = True
     try:
         requests.post(f"https://api.telegram.org/bot{token}/deleteWebhook",
                       json={"drop_pending_updates": False}, timeout=10)
     except Exception: pass
-    print(f"[bot] Polling started for token ...{token[-8:]}")
+    print(f"[bot] Polling started · token ...{token[-8:]}")
     while True:
         try:
             r = requests.get(
                 f"https://api.telegram.org/bot{token}/getUpdates",
-                params={"offset": TG_OFFSET, "timeout": 25, "allowed_updates": '["message"]'},
-                timeout=35
-            )
+                params={"offset": TG_OFFSET, "timeout": 25, "allowed_updates": '["message","callback_query"]'},
+                timeout=35)
             data = r.json()
             if not data.get("ok"):
-                print(f"[bot] getUpdates error: {data.get('description')}")
+                print(f"[bot] getUpdates err: {data.get('description')}")
                 time.sleep(5); continue
             for upd in data.get("result", []):
                 TG_OFFSET = max(TG_OFFSET, upd.get("update_id", 0) + 1)
                 try: tg_handle_update(upd)
-                except Exception as e: print(f"[bot] handle error: {e}")
+                except Exception as e: print(f"[bot] handle err: {e}")
         except requests.Timeout:
             continue
         except Exception as e:
-            print(f"[bot] loop error: {e}")
+            print(f"[bot] loop err: {e}")
             time.sleep(5)
 
 def start_bot_thread():
+    if TG_POLL_RUNNING: return
     t = threading.Thread(target=_bot_poller, daemon=True, name="tg-poller")
     t.start()
 
@@ -556,6 +1092,8 @@ def start_bot_thread():
 def proxy(tool_id):
     t = TOOL_MAP.get(tool_id)
     if not t: return jsonify(ok=False, error="Unknown endpoint"), 404
+    if is_maintenance():
+        return jsonify(ok=False, error="Service under maintenance"), 503
     user_key = (request.args.get("key") or "").strip()
     if not user_key:
         return _err_response("missing", "🔑 Missing API Key",
@@ -574,7 +1112,6 @@ def proxy(tool_id):
         if not v: return jsonify(ok=False, error=f"Missing parameter '{p}'"), 400
         params[p] = v
 
-    # ---------- Music API (different upstream) ----------
     if t["path"] == "__MUSIC__":
         try:
             up = requests.get(f"{MUSIC_API_BASE}/search", params={"song": params["song"]}, timeout=45)
@@ -584,17 +1121,14 @@ def proxy(tool_id):
         except Exception as e:
             log_request(user_key, row["name"], tool_id, str(params), "ERROR")
             return jsonify(ok=False, error=f"Music API error: {e}"), 502
-        try:
-            data = up.json()
-        except Exception:
-            data = {"ok": True, "raw": up.text}
+        try: data = up.json()
+        except Exception: data = {"ok": True, "raw": up.text}
         data["by"] = row.get("by_name") or "SHAYAN_EXPLORER"
         db_write("UPDATE api_keys SET req_count = req_count + 1, last_used = ? WHERE id = ?",
                  (iso(now_utc()), row["id"]))
         log_request(user_key, row["name"], tool_id, str(params), "OK")
         return jsonify(data), up.status_code
 
-    # ---------- Normal OSINT proxy (same base + same key for all) ----------
     payload = dict(params); payload["key"] = UPSTREAM_KEY
     try:
         up = requests.get(f"{UPSTREAM_BASE}/{t['path']}", params=payload, timeout=45)
@@ -633,7 +1167,7 @@ def health():
     return jsonify(ok=True, brand=BRAND, time=iso(now_utc()), db=DB_PATH,
                    telegram=bool(get_bot_token()), contact=TELEGRAM_CONTACT,
                    upstream=UPSTREAM_BASE, tools=len(TOOLS),
-                   music_api=True, bot_polling=True)
+                   maintenance=is_maintenance(), bot_running=TG_POLL_RUNNING)
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
@@ -698,32 +1232,24 @@ def api_stats():
     total_requests = sum(int(k["req_count"] or 0) for k in keys)
     today = now_utc().date().isoformat()
     today_requests = db_one("SELECT COUNT(*) c FROM logs WHERE substr(ts,1,10)=?", (today,))["c"]
-
-    rng = request.args.get("range", "30d")
-    days = {"today": 1, "7d": 7, "30d": 30, "90d": 90, "1y": 365, "all": 36500}.get(rng, 30)
-    start = now_utc() - timedelta(days=days)
-    rev_range = 0.0
-    for k in keys:
-        cd = parse_iso(k["created_at"])
-        if cd and cd >= start: rev_range += float(k["price"] or 0)
-    rev_total = sum(float(k["price"] or 0) for k in keys)
-
-    series = []
-    base = now_utc().date()
-    for i in range(13, -1, -1):
-        d = base - timedelta(days=i)
-        amt = 0.0; cnt = 0
-        for k in keys:
-            cd = parse_iso(k["created_at"])
-            if cd and cd.date() == d:
-                amt += float(k["price"] or 0); cnt += 1
-        series.append({"date": d.isoformat(), "amount": round(amt, 2), "count": cnt})
+    total_users = db_one("SELECT COUNT(*) c FROM users")["c"]
+    total_orders = db_one("SELECT COUNT(*) c FROM orders")["c"]
+    total_resellers = db_one("SELECT COUNT(*) c FROM users WHERE reseller_status='approved'")["c"]
+    pending_resellers = db_one("SELECT COUNT(*) c FROM users WHERE reseller_status='pending'")["c"]
+    total_wallet_deposit = db_one("SELECT COALESCE(SUM(amount),0) s FROM wallet_txns WHERE type='add' AND status='success'")["s"]
+    total_revenue_orders = db_one("SELECT COALESCE(SUM(amount),0) s FROM orders")["s"]
+    today_orders = db_one("SELECT COUNT(*) c FROM orders WHERE substr(created_at,1,10)=?", (today,))["c"]
+    today_revenue = db_one("SELECT COALESCE(SUM(amount),0) s FROM orders WHERE substr(created_at,1,10)=?", (today,))["s"]
 
     return jsonify(ok=True, total_keys=total_keys, active_keys=active_keys,
                    suspended_keys=suspended, expired_keys=expired,
                    total_requests=total_requests, today_requests=today_requests,
-                   revenue_total=round(rev_total, 2), revenue_range=round(rev_range, 2),
-                   range=rng, series=series)
+                   total_users=total_users, total_orders=total_orders,
+                   total_resellers=total_resellers, pending_resellers=pending_resellers,
+                   total_wallet_deposit=total_wallet_deposit,
+                   total_revenue=total_revenue_orders,
+                   today_orders=today_orders, today_revenue=today_revenue,
+                   maintenance=is_maintenance())
 
 @app.route("/admin/api/keys", methods=["GET"])
 @admin_required
@@ -739,21 +1265,15 @@ def api_keys_list():
 @admin_required
 def api_keys_create():
     d = request.get_json(silent=True) or {}
-    key = (d.get("key") or "").strip()
-    if not key: key = "FT-" + secrets.token_hex(10).upper()
-    if len(key) < 6: return jsonify(ok=False, error="Key must be at least 6 chars"), 400
-    if not all(ch.isalnum() or ch in "-_." for ch in key):
-        return jsonify(ok=False, error="Only letters, numbers, - _ ."), 400
+    key = (d.get("key") or "").strip() or ("FT-" + secrets.token_hex(10).upper())
     if db_one("SELECT id FROM api_keys WHERE key = ?", (key,)):
         return jsonify(ok=False, error="This key exists"), 409
-
     name = (d.get("name") or "").strip()[:60] or "unnamed"
     by_name = (d.get("by_name") or "").strip()[:60]
     tools = d.get("tools") or ["all"]
     if isinstance(tools, str): tools = [x.strip() for x in tools.split(",") if x.strip()]
     tools = [t for t in tools if t in TOOL_MAP]
     tools_str = "all" if (not tools or "all" in tools) else ",".join(sorted(set(tools)))
-
     expires_ms = d.get("expires_ms")
     expires_at = ms_to_iso(expires_ms) if expires_ms else None
     try: req_limit = max(0, int(d.get("req_limit") or 0))
@@ -761,7 +1281,6 @@ def api_keys_create():
     try: price = max(0.0, float(d.get("price") or 0))
     except Exception: price = 0.0
     note = (d.get("note") or "").strip()[:300]
-
     kid = db_write("INSERT INTO api_keys(key,name,by_name,tools,created_at,expires_at,req_limit,req_count,status,price,note) VALUES (?,?,?,?,?,?,?,0,'active',?,?)",
                    (key, name, by_name, tools_str, iso(now_utc()), expires_at, req_limit, price, note))
     row = key_state(db_one("SELECT * FROM api_keys WHERE id = ?", (kid,)))
@@ -825,44 +1344,178 @@ def api_logs():
     sql += " ORDER BY id DESC LIMIT ?"; args.append(limit)
     return jsonify(ok=True, logs=db_fetch(sql, tuple(args)))
 
-@app.route("/admin/api/debug/key/<key>", methods=["GET"])
-@super_admin_required
-def debug_key(key):
-    row = db_one("SELECT * FROM api_keys WHERE key = ?", (key,))
-    if not row: return jsonify(ok=False, error="not found"), 404
-    exp = parse_iso(row["expires_at"])
-    now = now_utc()
-    return jsonify(
-        ok=True, key=row["key"],
-        raw_expires_at=row["expires_at"],
-        parsed_expires_at=exp.isoformat() if exp else None,
-        now_utc=now.isoformat(),
-        is_expired=(exp and now >= exp),
-        seconds_until_expiry=(exp - now).total_seconds() if exp else None,
-        human=humanize_expiry(exp),
-        status=row["status"]
-    )
+# ---- Products ----
+@app.route("/admin/api/products", methods=["GET"])
+@admin_required
+def api_products_list():
+    return jsonify(ok=True, products=db_fetch("SELECT * FROM api_products ORDER BY id DESC"))
 
-@app.route("/admin/api/members", methods=["GET"])
-@super_admin_required
-def api_members():
-    q = (request.args.get("q") or "").strip().lower()
-    rows = db_fetch("SELECT id,username,name,status,created_at,created_by,last_login,expires_at FROM members ORDER BY id DESC")
-    if q:
-        rows = [r for r in rows if q in (r["username"] or "").lower() or q in (r["name"] or "").lower()]
-    return jsonify(ok=True, members=rows)
+@app.route("/admin/api/products", methods=["POST"])
+@admin_required
+def api_products_create():
+    d = request.get_json(silent=True) or {}
+    name = (d.get("name") or "").strip()
+    if not name: return jsonify(ok=False, error="Name required"), 400
+    pid = db_write("INSERT INTO api_products(name,description,endpoints,price_1d,price_1w,price_1m,price_3m,price_lt,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                   (name[:80], (d.get("description") or "")[:500],
+                    (d.get("endpoints") or "all")[:200],
+                    float(d.get("price_1d") or 0), float(d.get("price_1w") or 0),
+                    float(d.get("price_1m") or 0), float(d.get("price_3m") or 0),
+                    float(d.get("price_lt") or 0), "active", iso(now_utc())))
+    return jsonify(ok=True, product=db_one("SELECT * FROM api_products WHERE id=?", (pid,)))
 
-@app.route("/admin/api/members/<int:mid>", methods=["DELETE"])
-@super_admin_required
-def api_member_delete(mid):
-    db_write("DELETE FROM members WHERE id = ?", (mid,))
+@app.route("/admin/api/products/<int:pid>", methods=["PATCH"])
+@admin_required
+def api_products_edit(pid):
+    d = request.get_json(silent=True) or {}
+    updates = {}
+    for k in ("name", "description", "endpoints", "status"):
+        if k in d: updates[k] = str(d[k])[:500]
+    for k in ("price_1d", "price_1w", "price_1m", "price_3m", "price_lt"):
+        if k in d:
+            try: updates[k] = float(d[k] or 0)
+            except Exception: updates[k] = 0.0
+    if updates:
+        sets = ", ".join(f"{k}=?" for k in updates)
+        db_write(f"UPDATE api_products SET {sets} WHERE id=?", tuple(updates.values()) + (pid,))
+    return jsonify(ok=True, product=db_one("SELECT * FROM api_products WHERE id=?", (pid,)))
+
+@app.route("/admin/api/products/<int:pid>", methods=["DELETE"])
+@admin_required
+def api_products_delete(pid):
+    db_write("DELETE FROM api_products WHERE id=?", (pid,))
     return jsonify(ok=True)
 
+# ---- Users / Customers ----
+@app.route("/admin/api/users", methods=["GET"])
+@admin_required
+def api_users_list():
+    q = (request.args.get("q") or "").strip().lower()
+    rows = db_fetch("SELECT * FROM users ORDER BY id DESC LIMIT 500")
+    if q:
+        rows = [r for r in rows if q in str(r["tg_id"]) or q in (r["username"] or "").lower()
+                or q in (r["first_name"] or "").lower()]
+    return jsonify(ok=True, users=rows)
+
+@app.route("/admin/api/users/fund", methods=["POST"])
+@admin_required
+def api_users_fund():
+    d = request.get_json(silent=True) or {}
+    try: tg_id = int(d.get("tg_id"))
+    except Exception: return jsonify(ok=False, error="Invalid tg_id"), 400
+    try: amount = float(d.get("amount") or 0)
+    except Exception: return jsonify(ok=False, error="Invalid amount"), 400
+    action = d.get("action", "add")
+    if amount <= 0: return jsonify(ok=False, error="Amount must be > 0"), 400
+    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    if not u: return jsonify(ok=False, error="User not found"), 404
+    if action == "add":
+        new_bal = round(u["wallet"] + amount, 2)
+        db_write("UPDATE users SET wallet=? WHERE tg_id=?", (new_bal, tg_id))
+        db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,description,created_at) VALUES (?,?,?,?,?,?)",
+                 (tg_id, amount, "add", "success", "Admin manual add", iso(now_utc())))
+    else:
+        new_bal = round(max(0, u["wallet"] - amount), 2)
+        db_write("UPDATE users SET wallet=? WHERE tg_id=?", (new_bal, tg_id))
+        db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,description,created_at) VALUES (?,?,?,?,?,?)",
+                 (tg_id, amount, "deduct", "success", "Admin manual deduct", iso(now_utc())))
+    # Notify user
+    if u["tg_id"]:
+        try:
+            emoji = "📥" if action == "add" else "📤"
+            _tg_send(u["tg_id"],
+                     f"{emoji} <b>Wallet Updated by Admin</b>\n\n"
+                     f"Amount: <b>₹{amount:.2f}</b>\n"
+                     f"New Balance: <b>₹{new_bal:.2f}</b>")
+        except Exception: pass
+    return jsonify(ok=True, wallet=new_bal)
+
+# ---- Orders ----
+@app.route("/admin/api/orders", methods=["GET"])
+@admin_required
+def api_orders_list():
+    q = (request.args.get("q") or "").strip().lower()
+    rows = db_fetch("SELECT o.*, u.username FROM orders o LEFT JOIN users u ON u.tg_id = o.tg_id ORDER BY o.id DESC LIMIT 300")
+    if q:
+        rows = [r for r in rows if q in (r["product_name"] or "").lower()
+                or q in (r["api_key"] or "").lower()
+                or q in str(r["tg_id"]) or q in (r["username"] or "").lower()]
+    return jsonify(ok=True, orders=rows)
+
+# ---- Resellers ----
+@app.route("/admin/api/resellers", methods=["GET"])
+@admin_required
+def api_resellers_list():
+    rows = db_fetch("SELECT * FROM users WHERE reseller_status IN ('pending','approved','rejected') ORDER BY id DESC")
+    return jsonify(ok=True, resellers=rows)
+
+@app.route("/admin/api/resellers/<int:tg_id>/approve", methods=["POST"])
+@admin_required
+def api_reseller_approve(tg_id):
+    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    if not u: return jsonify(ok=False, error="User not found"), 404
+    db_write("UPDATE users SET reseller_status='approved' WHERE tg_id=?", (tg_id,))
+    try:
+        _tg_send(tg_id,
+                 "🎉 <b>RESELLER APPROVED!</b>\n\n"
+                 "✅ You are now an official reseller.\n"
+                 "💰 You get <b>50% OFF</b> on every API purchase!\n\n"
+                 "The discount is applied automatically.",
+                 {"inline_keyboard": [[{"text": "🛒 API Shop", "callback_data": "shop"}]]})
+    except Exception: pass
+    return jsonify(ok=True)
+
+@app.route("/admin/api/resellers/<int:tg_id>/reject", methods=["POST"])
+@admin_required
+def api_reseller_reject(tg_id):
+    db_write("UPDATE users SET reseller_status='rejected' WHERE tg_id=?", (tg_id,))
+    try:
+        _tg_send(tg_id, "❌ <b>Reseller request rejected.</b>\n\nContact support for more info.")
+    except Exception: pass
+    return jsonify(ok=True)
+
+# ---- Tutorials ----
+@app.route("/admin/api/tutorials", methods=["GET"])
+@admin_required
+def api_tutorials_list():
+    return jsonify(ok=True, tutorials=db_fetch("SELECT * FROM tutorials ORDER BY id DESC"))
+
+@app.route("/admin/api/tutorials/<int:tid>", methods=["DELETE"])
+@admin_required
+def api_tutorial_delete(tid):
+    db_write("DELETE FROM tutorials WHERE id=?", (tid,))
+    return jsonify(ok=True)
+
+# ---- Broadcast ----
+@app.route("/admin/api/broadcast", methods=["POST"])
+@admin_required
+def api_broadcast():
+    d = request.get_json(silent=True) or {}
+    text = (d.get("text") or "").strip()
+    if not text: return jsonify(ok=False, error="Text required"), 400
+    users = db_fetch("SELECT tg_id FROM users WHERE tg_id IS NOT NULL")
+    sent = 0; failed = 0
+    for u in users:
+        try:
+            r = _tg_send(u["tg_id"], text)
+            if r and r.get("ok"): sent += 1
+            else: failed += 1
+        except Exception: failed += 1
+        time.sleep(0.05)
+    return jsonify(ok=True, sent=sent, failed=failed)
+
+# ---- Bot config ----
 @app.route("/admin/api/telegram/config", methods=["GET"])
 @super_admin_required
 def api_tg_config():
     return jsonify(ok=True, token=get_bot_token(), chat_id=get_bot_chat(),
-                   secret=get_bot_secret(), public_url=get_public_url())
+                   secret=get_bot_secret(), public_url=get_public_url(),
+                   channel_id=get_channel_id(), support_username=get_support_username(),
+                   razorpay_key_id=get_razorpay_id(),
+                   razorpay_key_secret_set=bool(get_razorpay_secret()),
+                   maintenance=is_maintenance(),
+                   reseller_price=get_setting("reseller_price", "149"),
+                   bot_running=TG_POLL_RUNNING)
 
 @app.route("/admin/api/telegram/save-token", methods=["POST"])
 @super_admin_required
@@ -881,23 +1534,57 @@ def api_tg_save_token():
     set_setting("tg_bot_token", token)
     try: requests.post(f"https://api.telegram.org/bot{token}/deleteWebhook", json={}, timeout=10)
     except Exception: pass
-    return jsonify(ok=True, bot_username=bot_username)
+    # Start poller now
+    start_bot_thread()
+    return jsonify(ok=True, bot_username=bot_username, bot_running=TG_POLL_RUNNING)
 
 @app.route("/admin/api/telegram/save-chat", methods=["POST"])
 @super_admin_required
 def api_tg_save_chat():
     d = request.get_json(silent=True) or {}
-    chat_id = str(d.get("chat_id") or "").strip()
-    if not chat_id: return jsonify(ok=False, error="Empty"), 400
-    set_setting("tg_chat_id", chat_id)
+    set_setting("tg_chat_id", str(d.get("chat_id") or "").strip())
     return jsonify(ok=True)
 
-@app.route("/admin/api/telegram/save-public", methods=["POST"])
+@app.route("/admin/api/telegram/save-channel", methods=["POST"])
 @super_admin_required
-def api_tg_save_public():
+def api_tg_save_channel():
     d = request.get_json(silent=True) or {}
-    set_setting("public_base_url", (d.get("url") or "").strip().rstrip("/"))
+    set_setting("tg_channel_id", str(d.get("channel_id") or "").strip())
     return jsonify(ok=True)
+
+@app.route("/admin/api/telegram/save-support", methods=["POST"])
+@super_admin_required
+def api_tg_save_support():
+    d = request.get_json(silent=True) or {}
+    set_setting("support_username", (d.get("support_username") or "").strip().lstrip("@"))
+    return jsonify(ok=True)
+
+@app.route("/admin/api/telegram/save-razorpay", methods=["POST"])
+@super_admin_required
+def api_tg_save_razorpay():
+    d = request.get_json(silent=True) or {}
+    key_id = (d.get("key_id") or "").strip()
+    key_secret = (d.get("key_secret") or "").strip()
+    if key_id: set_setting("razorpay_key_id", key_id)
+    if key_secret: set_setting("razorpay_key_secret", key_secret)
+    return jsonify(ok=True, key_id_set=bool(get_razorpay_id()), key_secret_set=bool(get_razorpay_secret()))
+
+@app.route("/admin/api/telegram/save-reseller-price", methods=["POST"])
+@super_admin_required
+def api_tg_save_reseller_price():
+    d = request.get_json(silent=True) or {}
+    try: price = float(d.get("price") or 149)
+    except Exception: price = 149
+    set_setting("reseller_price", str(price))
+    return jsonify(ok=True, price=price)
+
+@app.route("/admin/api/telegram/maintenance", methods=["POST"])
+@super_admin_required
+def api_tg_maintenance():
+    d = request.get_json(silent=True) or {}
+    val = "1" if d.get("enabled") else "0"
+    set_setting("maintenance_mode", val)
+    return jsonify(ok=True, maintenance=(val == "1"))
 
 @app.route("/admin/api/telegram/install", methods=["POST"])
 @super_admin_required
@@ -905,25 +1592,11 @@ def api_tg_install():
     token = get_bot_token()
     if not token: return jsonify(ok=False, error="Save bot token first"), 400
     start_bot_thread()
-    base = _public_base()
-    webhook_ok = False
-    if base.startswith("http") and "localhost" not in base and "127.0.0.1" not in base:
-        webhook_url = base + "/telegram/webhook"
-        secret = get_bot_secret() or secrets.token_hex(16)
-        set_setting("tg_webhook_secret", secret)
-        try:
-            r = requests.post(f"https://api.telegram.org/bot{token}/setWebhook",
-                              json={"url": webhook_url, "allowed_updates": ["message"],
-                                    "secret_token": secret}, timeout=15)
-            webhook_ok = r.json().get("ok", False)
-        except Exception: pass
     test_ok = False
     if get_bot_chat():
         test_ok = bool(_tg_send(get_bot_chat(),
-            "✅ <b>Bot is running 24/7!</b>\n\n"
-            "Send /generate_key vernex@16vx john 1d\n"
-            "or /generatekey for the step-by-step wizard."))
-    return jsonify(ok=True, polling=True, webhook=webhook_ok, test_sent=test_ok)
+            "✅ <b>Bot is LIVE!</b>\n\nMarketplace bot is running 24/7 via polling."))
+    return jsonify(ok=True, polling=True, test_sent=test_ok, running=TG_POLL_RUNNING)
 
 @app.route("/admin/api/telegram/status", methods=["GET"])
 @super_admin_required
@@ -932,7 +1605,7 @@ def api_tg_status():
     if not token: return jsonify(ok=True, configured=False)
     try:
         r = requests.get(f"https://api.telegram.org/bot{token}/getWebhookInfo", timeout=15)
-        return jsonify(ok=True, configured=True, info=r.json())
+        return jsonify(ok=True, configured=True, info=r.json(), running=TG_POLL_RUNNING)
     except Exception as e:
         return jsonify(ok=False, error=str(e)), 500
 
@@ -941,373 +1614,180 @@ def api_tg_status():
 def api_tg_test():
     chat_id = get_bot_chat()
     if not chat_id: return jsonify(ok=False, error="Save Chat ID first"), 400
-    res = _tg_send(chat_id, "🧪 <b>Test</b>\nBot connected. Send /generate_key vernex@16vx john 1d")
+    res = _tg_send(chat_id, "🧪 <b>Test</b> — Bot is connected and running 24/7.")
     if res and res.get("ok"): return jsonify(ok=True)
     return jsonify(ok=False, error=(res or {}).get("description", "Failed")), 400
+
+@app.route("/admin/api/settings/public-url", methods=["POST"])
+@super_admin_required
+def api_save_public_url():
+    d = request.get_json(silent=True) or {}
+    set_setting("public_base_url", (d.get("url") or "").strip().rstrip("/"))
+    return jsonify(ok=True)
 
 # ============================================================
 #                         LOGIN PAGE
 # ============================================================
 LOGIN_HTML = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SHAYAN_EXPLORER · Secure Login</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
 <style>
 :root{--cyan:#00e5ff;--violet:#8b5cf6;--txt:#e6f0ff;--mut:#7b93b5;--red:#ff4d6d;--green:#22e08a;--bg:#03060d}
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{height:100%}
-body{display:flex;align-items:center;justify-content:center;padding:20px;
-  font-family:'Inter',system-ui,-apple-system,sans-serif;color:var(--txt);
+body{display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;
+  font-family:'Inter',system-ui,sans-serif;color:var(--txt);
   background:radial-gradient(1000px 700px at 15% 0%,rgba(0,229,255,.16),transparent 60%),
-    radial-gradient(900px 600px at 90% 100%,rgba(139,92,246,.2),transparent 60%),var(--bg);
-  overflow:hidden}
-#bg{position:fixed;inset:0;z-index:0;pointer-events:none}
-#snow{position:fixed;inset:0;z-index:1;pointer-events:none}
-.wrap{position:relative;z-index:2;width:100%;max-width:440px;perspective:1400px}
+    radial-gradient(900px 600px at 90% 100%,rgba(139,92,246,.2),transparent 60%),var(--bg)}
+.wrap{width:100%;max-width:440px}
 .card{background:linear-gradient(160deg,rgba(14,26,45,.94),rgba(5,10,20,.97));
   border:1px solid rgba(0,229,255,.22);border-radius:24px;padding:38px 30px;
-  box-shadow:0 40px 100px -40px rgba(0,229,255,.65),0 0 0 1px rgba(255,255,255,.04) inset;
-  transform:rotateX(4deg);animation:float 8s ease-in-out infinite;position:relative;overflow:hidden}
-.card::before{content:"";position:absolute;inset:0;padding:1px;border-radius:24px;
-  background:linear-gradient(135deg,rgba(0,229,255,.5),transparent 40%,transparent 60%,rgba(139,92,246,.5));
-  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
-  -webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
-@keyframes float{0%,100%{transform:rotateX(4deg) translateY(0)}50%{transform:rotateX(4deg) translateY(-10px)}}
+  box-shadow:0 40px 100px -40px rgba(0,229,255,.65)}
 .logo{width:72px;height:72px;margin:0 auto 18px;border-radius:20px;display:grid;place-items:center;
-  font-weight:900;font-size:24px;letter-spacing:1px;color:#02121a;
-  background:linear-gradient(135deg,#00e5ff,#8b5cf6);
-  box-shadow:0 0 46px rgba(0,229,255,.75),0 8px 30px rgba(139,92,246,.4);
-  animation:pulse 3s ease-in-out infinite}
-@keyframes pulse{0%,100%{box-shadow:0 0 46px rgba(0,229,255,.75),0 8px 30px rgba(139,92,246,.4)}
-  50%{box-shadow:0 0 70px rgba(0,229,255,1),0 12px 40px rgba(139,92,246,.6)}}
+  font-weight:900;font-size:24px;color:#02121a;background:linear-gradient(135deg,#00e5ff,#8b5cf6);
+  box-shadow:0 0 46px rgba(0,229,255,.75)}
 h1{font-size:22px;text-align:center;letter-spacing:3px;font-weight:900;
-  background:linear-gradient(135deg,#fff,#7fe9ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+  background:linear-gradient(135deg,#fff,#7fe9ff);-webkit-background-clip:text;color:transparent}
 .sub{text-align:center;color:var(--mut);font-size:10.5px;letter-spacing:3px;margin:8px 0 30px;font-weight:600}
-label{display:block;font-size:10px;letter-spacing:2px;color:var(--mut);margin:16px 0 7px;
-  text-transform:uppercase;font-weight:700}
-.field{position:relative}
-.field::before{content:"";position:absolute;left:14px;top:50%;transform:translateY(-50%);
-  font-size:14px;opacity:.7;pointer-events:none}
-.field.u::before{content:"👤"}
-.field.p::before{content:"🔒"}
-input{width:100%;padding:14px 14px 14px 40px;border-radius:13px;
-  background:rgba(2,8,16,.85);border:1px solid rgba(0,229,255,.2);
-  color:var(--txt);font-size:14px;outline:none;transition:.25s;font-family:inherit}
-input:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,229,255,.15),0 0 24px -8px rgba(0,229,255,.7);background:rgba(2,8,16,.95)}
+label{display:block;font-size:10px;letter-spacing:2px;color:var(--mut);margin:16px 0 7px;text-transform:uppercase;font-weight:700}
+input{width:100%;padding:14px;border-radius:13px;background:rgba(2,8,16,.85);
+  border:1px solid rgba(0,229,255,.2);color:var(--txt);font-size:14px;outline:none;font-family:inherit}
+input:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,229,255,.15)}
 button{width:100%;margin-top:26px;padding:15px;border:0;border-radius:13px;cursor:pointer;
   font-weight:800;letter-spacing:2px;font-size:12.5px;color:#02121a;font-family:inherit;
-  background:linear-gradient(135deg,#00e5ff,#3b82f6);
-  box-shadow:0 18px 40px -18px rgba(0,229,255,.9);transition:.22s;
-  position:relative;overflow:hidden}
-button::before{content:"";position:absolute;inset:0;
-  background:linear-gradient(90deg,transparent,rgba(255,255,255,.35),transparent);
-  transform:translateX(-100%);transition:transform .6s}
-button:hover{transform:translateY(-2px);box-shadow:0 26px 48px -20px rgba(0,229,255,1)}
-button:hover::before{transform:translateX(100%)}
+  background:linear-gradient(135deg,#00e5ff,#3b82f6);box-shadow:0 18px 40px -18px rgba(0,229,255,.9)}
 .err{background:rgba(255,77,109,.12);border:1px solid rgba(255,77,109,.4);color:#ffb3c1;
   padding:12px 14px;border-radius:11px;font-size:12.5px;margin-bottom:8px;text-align:center;font-weight:500}
 .foot{margin-top:24px;text-align:center;font-size:10px;letter-spacing:2px;color:var(--mut);font-weight:600}
 .foot b{color:var(--cyan);font-weight:800}
-
-#hacker{display:none;position:fixed;inset:0;background:rgba(0,4,2,.98);z-index:9999;
-  font-family:'JetBrains Mono',monospace;color:#0f0;padding:40px;font-size:14px;
-  text-shadow:0 0 8px #0f0;overflow:hidden}
-#hacker.show{display:block;animation:flash .4s ease}
-@keyframes flash{0%{opacity:0}100%{opacity:1}}
-#hacker .scanline{position:absolute;inset:0;pointer-events:none;
-  background:repeating-linear-gradient(180deg,transparent 0,transparent 3px,rgba(0,255,0,.06) 3px,rgba(0,255,0,.06) 4px);
-  animation:scan 8s linear infinite}
-@keyframes scan{0%{transform:translateY(0)}100%{transform:translateY(4px)}}
-#hacker-text{line-height:1.9;position:relative;z-index:1}
-#hacker-text div{margin-bottom:6px;animation:typeIn .25s ease}
-@keyframes typeIn{from{opacity:0;transform:translateX(-10px)}to{opacity:1;transform:none}}
-#hacker-text .ok{color:#0f0;font-weight:700}
-#hacker-text .warn{color:#ff0}
-#hacker-text .err-line{color:#f55}
-.blink{animation:blink 1s step-end infinite}
-@keyframes blink{50%{opacity:0}}
-.progress{height:4px;background:rgba(0,255,0,.15);border-radius:2px;margin-top:20px;overflow:hidden}
-.progress-bar{height:100%;width:0;background:linear-gradient(90deg,#0f0,#0a0);
-  box-shadow:0 0 18px #0f0;transition:width .15s linear}
-</style>
-</head>
-<body>
-<canvas id="bg"></canvas>
-<canvas id="snow"></canvas>
-
-<div id="hacker">
-  <div class="scanline"></div>
-  <div id="hacker-text"></div>
-  <div class="progress"><div class="progress-bar" id="pbar"></div></div>
-</div>
-
-<div class="wrap">
-  <div class="card">
-    <div class="logo">SE</div>
-    <h1>SHAYAN_EXPLORER</h1>
-    <div class="sub">OSINT API · CONTROL CENTER</div>
-    <div class="err" id="errBox" style="display:none">__ERR__</div>
-    <form autocomplete="off" id="loginForm" onsubmit="startHacking(event)">
-      <label>Username</label>
-      <div class="field u"><input name="username" id="uName" placeholder="Enter username" required autofocus></div>
-      <label>Password</label>
-      <div class="field p"><input name="password" id="pWord" type="password" placeholder="Enter password" required></div>
-      <button type="submit">AUTHENTICATE</button>
-    </form>
-    <div class="foot">API DEVELOPER · <b>SHAYAN_EXPLORER</b></div>
-  </div>
-</div>
-
+</style></head><body>
+<div class="wrap"><div class="card">
+  <div class="logo">SE</div>
+  <h1>SHAYAN_EXPLORER</h1>
+  <div class="sub">API MARKETPLACE · CONTROL CENTER</div>
+  <div class="err" id="errBox" style="display:none">__ERR__</div>
+  <form onsubmit="return doLogin(event)" autocomplete="off">
+    <label>Username</label>
+    <input name="username" id="uName" placeholder="Enter username" required autofocus>
+    <label>Password</label>
+    <input name="password" id="pWord" type="password" placeholder="Enter password" required>
+    <button type="submit">AUTHENTICATE</button>
+  </form>
+  <div class="foot">DEVELOPED BY · <b>SHAYAN_EXPLORER</b></div>
+</div></div>
 <script>
-(function(){
-  const c = document.getElementById('bg'), ctx = c.getContext('2d');
-  let W, H, parts = [];
-  function resize(){ W = c.width = innerWidth; H = c.height = innerHeight; }
-  resize(); addEventListener('resize', resize);
-  for(let i=0;i<40;i++) parts.push({x:Math.random()*W,y:Math.random()*H,vx:(Math.random()-.5)*.3,vy:(Math.random()-.5)*.3,r:Math.random()*1.4+.4});
-  function tick(){
-    ctx.clearRect(0,0,W,H);
-    for(const p of parts){
-      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2);
-      ctx.fillStyle = 'rgba(0,229,255,.35)'; ctx.fill();
-      p.x += p.vx; p.y += p.vy;
-      if(p.x<0||p.x>W) p.vx *= -1;
-      if(p.y<0||p.y>H) p.vy *= -1;
-    }
-    for(let i=0;i<parts.length;i++){
-      for(let j=i+1;j<parts.length;j++){
-        const dx = parts[i].x-parts[j].x, dy = parts[i].y-parts[j].y;
-        const d = Math.sqrt(dx*dx+dy*dy);
-        if(d < 140){
-          ctx.beginPath(); ctx.moveTo(parts[i].x,parts[i].y); ctx.lineTo(parts[j].x,parts[j].y);
-          ctx.strokeStyle = `rgba(0,229,255,${.12*(1-d/140)})`; ctx.lineWidth = .5; ctx.stroke();
-        }
-      }
-    }
-    requestAnimationFrame(tick);
-  }
-  tick();
-})();
-
-(function(){
-  const c = document.getElementById('snow'), ctx = c.getContext('2d');
-  let W, H;
-  function resize(){ W = c.width = innerWidth; H = c.height = innerHeight; }
-  resize(); addEventListener('resize', resize);
-  const flakes = Array.from({length:60}, () => ({x:Math.random()*W,y:Math.random()*H,r:Math.random()*2.2+.3,dx:Math.random()*.4-.2,dy:Math.random()*.35+.15,o:Math.random()*.55+.2}));
-  function tick(){
-    ctx.clearRect(0,0,W,H);
-    for(const f of flakes){
-      ctx.beginPath(); ctx.arc(f.x,f.y,f.r,0,Math.PI*2);
-      ctx.fillStyle = `rgba(220,240,255,${f.o})`; ctx.fill();
-      f.x += f.dx; f.y += f.dy;
-      if(f.y > H+5){ f.y = -5; f.x = Math.random()*W; }
-      if(f.x < -5) f.x = W;
-      if(f.x > W+5) f.x = 0;
-    }
-    requestAnimationFrame(tick);
-  }
-  tick();
-})();
-
-function startHacking(e){
+async function doLogin(e){
   e.preventDefault();
-  const username = document.getElementById('uName').value.trim();
-  const password = document.getElementById('pWord').value;
-  if(!username || !password) return;
   const errBox = document.getElementById('errBox');
   errBox.style.display = 'none';
-  const loginPromise = fetch('/admin/login', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
-    body: JSON.stringify({username, password})
-  }).then(r => r.json()).catch(() => ({ok:false, error:'Network error'}));
-  const hacker = document.getElementById('hacker');
-  const textDiv = document.getElementById('hacker-text');
-  const pbar = document.getElementById('pbar');
-  textDiv.innerHTML = '';
-  pbar.style.width = '0%';
-  hacker.classList.add('show');
-  const lines = [
-    {t: "> [BOOT] Initializing SHAYAN_EXPLORER OSINT Engine...", c: ''},
-    {t: "> [SYS]  Loading modules......................... OK", c: 'ok'},
-    {t: "> [AUTH] Connecting to secure authentication...", c: ''},
-    {t: "> [NET]  Establishing encrypted channel........... OK", c: 'ok'},
-    {t: "> [SEC]  Validating credentials against database...", c: ''},
-    {t: "> [TOK]  Generating session token.................. OK", c: 'ok'},
-    {t: "> [DB]   Connecting to encrypted storage........... OK", c: 'ok'},
-    {t: "> [SYS]  Bypassing firewall protocols............. OK", c: 'ok'},
-    {t: "> [SYS]  ACCESS GRANTED. Loading dashboard...", c: 'ok'}
-  ];
-  let i = 0;
-  const interval = setInterval(() => {
-    if(i < lines.length){
-      const d = document.createElement('div');
-      d.textContent = lines[i].t;
-      if(lines[i].c) d.className = lines[i].c;
-      if(i === lines.length - 1) d.innerHTML += ' <span class="blink">▊</span>';
-      textDiv.appendChild(d);
-      pbar.style.width = Math.round(((i+1)/lines.length)*100) + '%';
-      i++;
-    } else {
-      clearInterval(interval);
-      loginPromise.then(result => {
-        if(result && result.ok){
-          sessionStorage.setItem('auth','1');
-          setTimeout(() => { location.href = '/admin'; }, 400);
-        } else {
-          hacker.classList.remove('show');
-          errBox.textContent = (result && result.error) || 'Login failed';
-          errBox.style.display = 'block';
-        }
-      });
-    }
-  }, 280);
+  try {
+    const r = await fetch('/admin/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+      body: JSON.stringify({
+        username: document.getElementById('uName').value.trim(),
+        password: document.getElementById('pWord').value
+      })
+    });
+    const d = await r.json();
+    if(d.ok){ sessionStorage.setItem('auth','1'); location.href = '/admin'; }
+    else { errBox.textContent = d.error || 'Login failed'; errBox.style.display = 'block'; }
+  } catch(e) {
+    errBox.textContent = 'Network error'; errBox.style.display = 'block';
+  }
+  return false;
 }
-</script>
-</body>
-</html>"""
+</script></body></html>"""
 
 # ============================================================
-#                       DASHBOARD PAGE
+#              DASHBOARD PAGE (with all admin panels)
 # ============================================================
 DASH_HTML = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5">
-<title>SHAYAN_EXPLORER · OSINT API CONTROL</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SHAYAN_EXPLORER · Control Center</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
 <style>
 :root{--bg:#03060d;--line:rgba(0,229,255,.16);--cyan:#00e5ff;--blue:#3b82f6;
   --violet:#8b5cf6;--green:#22e08a;--red:#ff4d6d;--amber:#ffb020;
-  --txt:#e6f0ff;--mut:#7b93b5;--r:16px;--ease:cubic-bezier(.2,.9,.3,1)}
+  --txt:#e6f0ff;--mut:#7b93b5;--r:16px}
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{height:100%}
-body{font-family:'Inter',system-ui,-apple-system,sans-serif;color:var(--txt);
-  background:var(--bg);overflow-x:hidden;-webkit-font-smoothing:antialiased}
+body{font-family:'Inter',system-ui,sans-serif;color:var(--txt);background:var(--bg);overflow-x:hidden}
 body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
   background:radial-gradient(1100px 650px at 10% -10%,rgba(0,229,255,.13),transparent 60%),
-    radial-gradient(900px 600px at 100% 0%,rgba(139,92,246,.14),transparent 55%),
-    radial-gradient(900px 700px at 50% 120%,rgba(59,130,246,.12),transparent 60%)}
-body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
-  background-image:linear-gradient(rgba(0,229,255,.045) 1px,transparent 1px),
-                   linear-gradient(90deg,rgba(0,229,255,.045) 1px,transparent 1px);
-  background-size:58px 58px;animation:grid 24s linear infinite;
-  -webkit-mask-image:radial-gradient(circle at 50% 30%,#000 15%,transparent 80%);
-          mask-image:radial-gradient(circle at 50% 30%,#000 15%,transparent 80%)}
-@keyframes grid{to{background-position:58px 58px,58px 58px}}
-#snow{position:fixed;inset:0;pointer-events:none;z-index:1}
-
+    radial-gradient(900px 600px at 100% 0%,rgba(139,92,246,.14),transparent 55%)}
 .app{position:relative;z-index:2;display:flex;min-height:100vh}
-
-.sidebar{width:250px;flex:0 0 250px;padding:20px 14px;display:flex;flex-direction:column;gap:6px;
+.sidebar{width:250px;flex:0 0 250px;padding:20px 14px;display:flex;flex-direction:column;gap:4px;
   background:linear-gradient(180deg,rgba(8,16,30,.95),rgba(4,9,18,.92));
   border-right:1px solid var(--line);position:sticky;top:0;height:100vh;overflow-y:auto;
-  transition:transform .3s var(--ease);z-index:60}
-.side-head{display:flex;gap:12px;align-items:center;padding:6px 6px 18px;
-  border-bottom:1px solid var(--line);margin-bottom:10px}
+  transition:transform .3s;z-index:60}
+.side-head{display:flex;gap:12px;align-items:center;padding:6px 6px 16px;border-bottom:1px solid var(--line);margin-bottom:10px}
 .logo{width:44px;height:44px;border-radius:13px;display:grid;place-items:center;font-weight:900;
-  font-size:15px;color:#02121a;background:linear-gradient(135deg,#00e5ff,#8b5cf6);
-  box-shadow:0 0 26px rgba(0,229,255,.6);flex:0 0 44px}
+  font-size:15px;color:#02121a;background:linear-gradient(135deg,#00e5ff,#8b5cf6);box-shadow:0 0 26px rgba(0,229,255,.6)}
 .side-title{font-size:12.5px;font-weight:800;letter-spacing:1.6px}
 .side-sub{font-size:9px;letter-spacing:2px;color:var(--mut);margin-top:3px;font-weight:600}
-.nav-item{display:flex;align-items:center;gap:11px;width:100%;padding:12px 13px;border-radius:12px;
-  background:transparent;border:1px solid transparent;color:var(--mut);font-size:13px;
-  font-weight:600;cursor:pointer;text-align:left;transition:.2s var(--ease);
-  letter-spacing:.3px;font-family:inherit}
-.nav-item span{width:20px;text-align:center;font-size:14px;opacity:.9}
-.nav-item:hover{background:rgba(0,229,255,.07);color:var(--txt);border-color:rgba(0,229,255,.14)}
+.nav-item{display:flex;align-items:center;gap:11px;width:100%;padding:11px 13px;border-radius:12px;
+  background:transparent;border:1px solid transparent;color:var(--mut);font-size:12.5px;
+  font-weight:600;cursor:pointer;text-align:left;transition:.2s;letter-spacing:.3px;font-family:inherit}
+.nav-item span{width:20px;text-align:center;font-size:14px}
+.nav-item:hover{background:rgba(0,229,255,.07);color:var(--txt)}
 .nav-item.active{background:linear-gradient(90deg,rgba(0,229,255,.18),rgba(0,229,255,.02));
-  color:#fff;border-color:rgba(0,229,255,.35);box-shadow:0 0 24px -10px rgba(0,229,255,.9)}
-.side-foot{margin-top:auto;padding-top:14px;border-top:1px solid var(--line);
-  display:flex;flex-direction:column;gap:10px}
+  color:#fff;border-color:rgba(0,229,255,.35)}
+.side-foot{margin-top:auto;padding-top:14px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:10px}
 .dev{font-size:9.5px;letter-spacing:1.6px;color:var(--mut);text-align:center;font-weight:600}
 .dev b{color:var(--cyan);font-size:11px;letter-spacing:1.4px}
-
 .main{flex:1;min-width:0;display:flex;flex-direction:column}
-.topbar{display:flex;align-items:center;gap:14px;padding:14px 20px;position:sticky;
-  top:0;z-index:50;background:rgba(4,9,18,.82);backdrop-filter:blur(14px);
-  border-bottom:1px solid var(--line)}
+.topbar{display:flex;align-items:center;gap:14px;padding:14px 20px;position:sticky;top:0;z-index:50;
+  background:rgba(4,9,18,.82);backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
 .icon-btn{width:40px;height:40px;border-radius:11px;border:1px solid var(--line);
-  background:rgba(0,229,255,.07);color:var(--cyan);font-size:17px;cursor:pointer;
-  display:none;place-items:center;transition:.18s}
-.icon-btn:hover{background:rgba(0,229,255,.18)}
+  background:rgba(0,229,255,.07);color:var(--cyan);font-size:17px;cursor:pointer;display:none;place-items:center}
 .top-brand{font-size:13px;font-weight:800;letter-spacing:2px}
-.top-brand small{display:block;font-size:9px;letter-spacing:2.4px;color:var(--mut);
-  font-weight:600;margin-top:2px}
+.top-brand small{display:block;font-size:9px;letter-spacing:2.4px;color:var(--mut);font-weight:600;margin-top:2px}
 .top-spacer{flex:1}
 .chip{font-size:10px;letter-spacing:1.4px;padding:7px 12px;border-radius:999px;
-  border:1px solid rgba(34,224,138,.4);color:var(--green);
-  background:rgba(34,224,138,.09);font-weight:700;position:relative}
-.chip::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;
-  background:var(--green);margin-right:6px;box-shadow:0 0 10px var(--green);
-  animation:pulseDot 1.5s infinite}
-@keyframes pulseDot{0%,100%{opacity:1}50%{opacity:.3}}
-
+  border:1px solid rgba(34,224,138,.4);color:var(--green);background:rgba(34,224,138,.09);font-weight:700}
+.chip.maint{border-color:rgba(255,176,32,.5);color:var(--amber);background:rgba(255,176,32,.12)}
 .content{padding:22px;flex:1}
-.view{display:none;animation:fadeIn .4s var(--ease)}
+.view{display:none;animation:fadeIn .4s}
 .view.active{display:block}
 @keyframes fadeIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
-
 .grid{display:grid;gap:16px}
 .g4{grid-template-columns:repeat(4,1fr)}
 .g3{grid-template-columns:repeat(3,1fr)}
 .card{background:linear-gradient(160deg,rgba(13,24,42,.9),rgba(6,12,24,.88));
-  border:1px solid var(--line);border-radius:var(--r);padding:20px;position:relative;
-  box-shadow:0 20px 44px -28px rgba(0,229,255,.55),inset 0 1px 0 rgba(255,255,255,.05);
-  transition:transform .3s var(--ease),box-shadow .3s var(--ease);overflow:hidden}
-.card::before{content:"";position:absolute;top:-50%;right:-30%;width:200px;height:200px;
-  background:radial-gradient(circle,rgba(0,229,255,.15),transparent 70%);pointer-events:none;opacity:0;transition:.4s}
-.card:hover{transform:translateY(-4px) rotateX(1deg);
-  box-shadow:0 30px 60px -26px rgba(0,229,255,.75)}
-.card:hover::before{opacity:1}
-.card h3{margin:0 0 8px;font-size:10.5px;letter-spacing:2px;color:var(--mut);
-  font-weight:700;text-transform:uppercase}
-.card .big{font-size:32px;font-weight:900;letter-spacing:-1px;
-  background:linear-gradient(135deg,#fff,#7fe9ff);-webkit-background-clip:text;
-  background-clip:text;color:transparent;line-height:1.1}
+  border:1px solid var(--line);border-radius:var(--r);padding:20px;
+  box-shadow:0 20px 44px -28px rgba(0,229,255,.55)}
+.card h3{margin:0 0 8px;font-size:10.5px;letter-spacing:2px;color:var(--mut);font-weight:700;text-transform:uppercase}
+.card .big{font-size:30px;font-weight:900;
+  background:linear-gradient(135deg,#fff,#7fe9ff);-webkit-background-clip:text;color:transparent;line-height:1.1}
 .card .sub{font-size:11px;color:var(--mut);margin-top:8px;font-weight:500}
-
 .panel{background:linear-gradient(160deg,rgba(11,20,36,.92),rgba(5,10,20,.9));
-  border:1px solid var(--line);border-radius:var(--r);padding:20px;margin-top:20px;
-  box-shadow:0 20px 50px -34px rgba(0,229,255,.6)}
+  border:1px solid var(--line);border-radius:var(--r);padding:20px;margin-top:20px}
 .panel-head{display:flex;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .panel-head h2{margin:0;font-size:12px;letter-spacing:2.2px;font-weight:800;color:#eaf6ff}
 .panel-head .spacer{flex:1}
-
 .btn{padding:10px 18px;border-radius:11px;border:1px solid rgba(0,229,255,.35);
   background:linear-gradient(135deg,rgba(0,229,255,.2),rgba(59,130,246,.16));
   color:#eaffff;font-size:12px;font-weight:700;letter-spacing:1.1px;cursor:pointer;
-  transition:.2s var(--ease);font-family:inherit;position:relative;overflow:hidden}
+  transition:.2s;font-family:inherit}
 .btn:hover{transform:translateY(-2px);box-shadow:0 14px 30px -14px rgba(0,229,255,.9)}
-.btn:disabled{opacity:.5;cursor:not-allowed;transform:none}
+.btn:disabled{opacity:.5;cursor:not-allowed}
 .btn.ghost{background:transparent;border-color:var(--line);color:var(--mut)}
-.btn.ghost:hover{color:#fff;border-color:rgba(0,229,255,.5);background:rgba(0,229,255,.06)}
+.btn.ghost:hover{color:#fff;border-color:rgba(0,229,255,.5)}
 .btn.red{border-color:rgba(255,77,109,.45);background:rgba(255,77,109,.12);color:#ffb3c1}
 .btn.green{border-color:rgba(34,224,138,.45);background:rgba(34,224,138,.12);color:#9ff5cd}
 .btn.amber{border-color:rgba(255,176,32,.45);background:rgba(255,176,32,.12);color:#ffd894}
-.btn.sm{padding:7px 11px;font-size:10.5px;letter-spacing:.8px;border-radius:9px}
+.btn.sm{padding:7px 11px;font-size:10.5px;letter-spacing:.8px}
 .btn.loading{color:transparent;pointer-events:none;position:relative}
 .btn.loading::after{content:"";position:absolute;inset:0;margin:auto;width:16px;height:16px;
-  border:2px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;
-  animation:spin .7s linear infinite}
+  border:2px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
-
-input,select,textarea{width:100%;padding:11px 13px;border-radius:11px;
-  background:rgba(2,8,16,.9);border:1px solid rgba(0,229,255,.18);color:var(--txt);
-  font-size:13px;outline:none;font-family:inherit;transition:.18s}
-input:focus,select:focus,textarea:focus{border-color:var(--cyan);
-  box-shadow:0 0 0 3px rgba(0,229,255,.13)}
+input,select,textarea{width:100%;padding:11px 13px;border-radius:11px;background:rgba(2,8,16,.9);
+  border:1px solid rgba(0,229,255,.18);color:var(--txt);font-size:13px;outline:none;font-family:inherit}
+input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,229,255,.13)}
 .search{max-width:280px}
-label.fl{display:block;font-size:10px;letter-spacing:1.6px;color:var(--mut);
-  margin:14px 0 6px;text-transform:uppercase;font-weight:700}
-
+label.fl{display:block;font-size:10px;letter-spacing:1.6px;color:var(--mut);margin:14px 0 6px;text-transform:uppercase;font-weight:700}
 .tbl-wrap{overflow-x:auto;border-radius:12px;border:1px solid rgba(0,229,255,.1)}
 table{width:100%;border-collapse:collapse;font-size:12.3px;min-width:760px}
 th{text-align:left;padding:12px;font-size:9.6px;letter-spacing:1.7px;color:var(--mut);
@@ -1315,415 +1795,388 @@ th{text-align:left;padding:12px;font-size:9.6px;letter-spacing:1.7px;color:var(-
   white-space:nowrap;font-weight:800}
 td{padding:12px;border-bottom:1px solid rgba(0,229,255,.07);vertical-align:middle}
 tr:hover td{background:rgba(0,229,255,.04)}
-.mono{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:11.4px;color:#9de8ff;
-  word-break:break-all;font-weight:500}
-
-.badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:9.5px;
-  letter-spacing:1.1px;font-weight:800;text-transform:uppercase}
+.mono{font-family:'JetBrains Mono',monospace;font-size:11.4px;color:#9de8ff;word-break:break-all;font-weight:500}
+.badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:9.5px;letter-spacing:1.1px;font-weight:800;text-transform:uppercase}
 .b-active{background:rgba(34,224,138,.14);color:var(--green);border:1px solid rgba(34,224,138,.35)}
 .b-susp{background:rgba(255,176,32,.13);color:var(--amber);border:1px solid rgba(255,176,32,.35)}
 .b-exp{background:rgba(255,77,109,.13);color:var(--red);border:1px solid rgba(255,77,109,.35)}
-.b-warn{background:rgba(255,176,32,.13);color:var(--amber);border:1px solid rgba(255,176,32,.35);
-  animation:pulseBadge 2s infinite}
-@keyframes pulseBadge{0%,100%{box-shadow:0 0 0 0 rgba(255,176,32,.5)}50%{box-shadow:0 0 0 4px rgba(255,176,32,0)}}
+.b-pending{background:rgba(255,176,32,.13);color:var(--amber);border:1px solid rgba(255,176,32,.35)}
 .acts{display:flex;gap:6px;flex-wrap:wrap}
-
-.skel{background:linear-gradient(90deg,rgba(0,229,255,.05) 25%,rgba(0,229,255,.13) 50%,rgba(0,229,255,.05) 75%);
-  background-size:200% 100%;animation:shimmer 1.4s infinite;border-radius:6px;height:14px}
-@keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
-
-.modal{position:fixed;inset:0;z-index:200;display:none;align-items:center;
-  justify-content:center;padding:18px;background:rgba(2,6,14,.85);backdrop-filter:blur(7px)}
+.modal{position:fixed;inset:0;z-index:200;display:none;align-items:center;justify-content:center;
+  padding:18px;background:rgba(2,6,14,.85);backdrop-filter:blur(7px)}
 .modal.show{display:flex}
-.modal-box{width:100%;max-width:660px;max-height:90vh;overflow-y:auto;border-radius:20px;
-  padding:26px;background:linear-gradient(160deg,rgba(13,24,42,.98),rgba(5,10,20,.99));
-  border:1px solid rgba(0,229,255,.3);box-shadow:0 50px 110px -40px rgba(0,229,255,.85);
-  animation:pop .3s var(--ease)}
-@keyframes pop{from{opacity:0;transform:scale(.94) translateY(14px)}to{opacity:1;transform:none}}
+.modal-box{width:100%;max-width:660px;max-height:90vh;overflow-y:auto;border-radius:20px;padding:26px;
+  background:linear-gradient(160deg,rgba(13,24,42,.98),rgba(5,10,20,.99));
+  border:1px solid rgba(0,229,255,.3);box-shadow:0 50px 110px -40px rgba(0,229,255,.85)}
 .modal-box h2{margin:0 0 4px;font-size:15px;letter-spacing:2px}
 .modal-box p.hint{margin:0 0 8px;font-size:11px;color:var(--mut)}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.toolgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px;
-  max-height:210px;overflow-y:auto;padding:10px;border-radius:12px;
-  background:rgba(2,8,16,.6);border:1px solid rgba(0,229,255,.12)}
-.tool-item{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:9px;
-  cursor:pointer;font-size:11.4px;border:1px solid transparent;transition:.15s;color:var(--mut)}
+.toolgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px;max-height:210px;
+  overflow-y:auto;padding:10px;border-radius:12px;background:rgba(2,8,16,.6);border:1px solid rgba(0,229,255,.12)}
+.tool-item{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:9px;cursor:pointer;
+  font-size:11.4px;color:var(--mut)}
 .tool-item:hover{background:rgba(0,229,255,.07);color:var(--txt)}
-.tool-item input{width:15px;height:15px;accent-color:#00e5ff;cursor:pointer;flex:0 0 15px}
+.tool-item input{width:15px;height:15px;accent-color:#00e5ff}
 .quick{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-
-.chart{display:flex;align-items:flex-end;gap:7px;height:170px;padding:14px;
-  border-radius:14px;background:rgba(2,8,16,.6);border:1px solid rgba(0,229,255,.1)}
-.bar{flex:1;border-radius:6px 6px 3px 3px;min-height:4px;position:relative;
-  background:linear-gradient(180deg,#00e5ff,#3b82f6);
-  box-shadow:0 0 18px -6px rgba(0,229,255,.9);transition:height .6s var(--ease)}
-.bar:hover{background:linear-gradient(180deg,#8b5cf6,#00e5ff)}
-.bar span{position:absolute;bottom:-19px;left:0;right:0;text-align:center;
-  font-size:8.4px;color:var(--mut);font-weight:700}
-
-#toasts{position:fixed;top:16px;right:16px;z-index:999;display:flex;
-  flex-direction:column;gap:9px;max-width:340px}
+.empty{padding:30px;text-align:center;color:var(--mut);font-size:12px}
+#toasts{position:fixed;top:16px;right:16px;z-index:999;display:flex;flex-direction:column;gap:9px;max-width:340px}
 .toast{padding:13px 18px;border-radius:13px;font-size:12.5px;font-weight:600;
   background:rgba(9,18,32,.97);border:1px solid rgba(0,229,255,.35);color:#dff7ff;
-  box-shadow:0 20px 44px -20px rgba(0,229,255,.9);animation:slideIn .3s var(--ease);
-  display:flex;align-items:center;gap:10px}
-.toast::before{content:"ℹ";font-size:16px}
+  box-shadow:0 20px 44px -20px rgba(0,229,255,.9);animation:slideIn .3s}
+.toast::before{content:"ℹ";font-size:16px;margin-right:6px}
 .toast.err{border-color:rgba(255,77,109,.55);color:#ffc2cc}
 .toast.err::before{content:"✕"}
 .toast.ok{border-color:rgba(34,224,138,.55);color:#a8f7d2}
 .toast.ok::before{content:"✓"}
 @keyframes slideIn{from{opacity:0;transform:translateX(30px)}to{opacity:1;transform:none}}
-
-.empty{padding:30px;text-align:center;color:var(--mut);font-size:12px}
-.overlay{position:fixed;inset:0;background:rgba(2,6,14,.7);backdrop-filter:blur(3px);
-  z-index:55;display:none}
-.overlay.show{display:block}
-
-.doc-item{padding:14px;border-radius:12px;background:rgba(2,8,16,.6);
-  border:1px solid rgba(0,229,255,.1);margin-bottom:10px;transition:.2s var(--ease)}
-.doc-item:hover{border-color:rgba(0,229,255,.3);transform:translateX(3px)}
-.doc-item .u{font-family:'JetBrains Mono',monospace;font-size:11.6px;color:#8ce8ff;word-break:break-all}
-.doc-item .d{font-size:10.4px;color:var(--mut);margin-top:4px;letter-spacing:.6px;font-weight:500}
-
-.menu3-wrap{position:relative}
-.icon-btn-3dot{width:40px;height:40px;border-radius:11px;border:1px solid var(--line);
-  background:rgba(0,229,255,.07);color:var(--cyan);font-size:20px;cursor:pointer;
-  display:grid;place-items:center;transition:.22s var(--ease);font-weight:900;line-height:1}
-.icon-btn-3dot:hover{background:rgba(0,229,255,.18);transform:rotate(90deg)}
-.menu3{position:absolute;top:calc(100% + 10px);right:0;min-width:230px;
-  background:linear-gradient(160deg,rgba(13,24,42,.98),rgba(5,10,20,.99));
-  border:1px solid rgba(0,229,255,.3);border-radius:14px;padding:8px;
-  box-shadow:0 25px 55px -20px rgba(0,229,255,.9);display:none;z-index:120}
-.menu3.show{display:block;animation:menuPop .22s var(--ease)}
-@keyframes menuPop{from{opacity:0;transform:scale(.95) translateY(-6px)}to{opacity:1;transform:none}}
-.menu3 .mi{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;
-  border:0;background:transparent;color:var(--txt);text-align:left;font-size:12.5px;
-  font-weight:600;cursor:pointer;border-radius:9px;font-family:inherit;
-  text-decoration:none;letter-spacing:.3px;transition:.15s}
-.menu3 .mi:hover{background:rgba(0,229,255,.12);color:#fff}
-.menu3 .mi .ic{width:22px;text-align:center;font-size:14px}
-.menu3 .sep{height:1px;background:rgba(0,229,255,.13);margin:6px 4px}
-.menu3 .mi.danger{color:#ffb3c1}
-.menu3 .mi.danger:hover{background:rgba(255,77,109,.15);color:#ff8ea0}
-
 .copy-inline{padding:5px 9px;border-radius:7px;border:1px solid rgba(0,229,255,.35);
-  background:rgba(0,229,255,.09);color:#8ce8ff;font-size:10px;font-weight:800;
-  letter-spacing:.8px;cursor:pointer;font-family:inherit;transition:.15s;white-space:nowrap}
+  background:rgba(0,229,255,.09);color:#8ce8ff;font-size:10px;font-weight:800;cursor:pointer;font-family:inherit;white-space:nowrap}
 .copy-inline:hover{background:rgba(0,229,255,.22);color:#fff}
-.copy-inline.copied{background:rgba(34,224,138,.22);border-color:rgba(34,224,138,.5);color:#a8f7d2}
-
-.wiz-step{padding:14px 16px;border-radius:12px;background:rgba(2,8,16,.6);
-  border:1px solid rgba(0,229,255,.12);margin-bottom:12px;transition:.22s}
-.wiz-step.done{border-color:rgba(34,224,138,.4);background:rgba(34,224,138,.06)}
-.wiz-step .sh{display:flex;align-items:center;gap:10px;margin-bottom:10px}
-.wiz-step .sh .n{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;
-  background:rgba(0,229,255,.15);color:var(--cyan);font-weight:900;font-size:12px}
-.wiz-step.done .sh .n{background:rgba(34,224,138,.2);color:var(--green)}
-.wiz-step .sh .t{font-size:12px;font-weight:800;letter-spacing:1.4px}
-.wiz-step .status{font-size:11px;color:var(--mut);margin-top:8px;line-height:1.6}
-
+.toggle{position:relative;display:inline-block;width:50px;height:26px}
+.toggle input{display:none}
+.toggle .slider{position:absolute;inset:0;border-radius:26px;background:rgba(255,77,109,.3);
+  transition:.3s;cursor:pointer;border:1px solid rgba(255,77,109,.4)}
+.toggle .slider:before{content:"";position:absolute;width:20px;height:20px;border-radius:50%;background:#fff;
+  top:2px;left:2px;transition:.3s}
+.toggle input:checked + .slider{background:rgba(34,224,138,.4);border-color:rgba(34,224,138,.5)}
+.toggle input:checked + .slider:before{transform:translateX(24px)}
 @media(max-width:1100px){.g4{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:860px){
-  .sidebar{position:fixed;left:0;top:0;height:100vh;transform:translateX(-105%);
-    box-shadow:0 0 70px rgba(0,229,255,.22)}
+  .sidebar{position:fixed;left:0;top:0;height:100vh;transform:translateX(-105%)}
   .sidebar.open{transform:translateX(0)}
   .icon-btn{display:grid}
   .content{padding:14px}
   .g4,.g3{grid-template-columns:1fr}
   .row2{grid-template-columns:1fr}
-  .panel{padding:14px}
-  .top-brand{font-size:11px;letter-spacing:1.4px}
-  .card .big{font-size:24px}
-  .search{max-width:100%;width:100%}
-  .chip{display:none}
 }
-</style>
-</head>
-<body>
-<canvas id="snow"></canvas>
+</style></head><body>
 <div id="toasts"></div>
-
 <div class="app">
   <aside class="sidebar" id="sidebar">
     <div class="side-head">
       <div class="logo">SE</div>
-      <div>
-        <div class="side-title">SHAYAN_EXPLORER</div>
-        <div class="side-sub">OSINT API CONTROL</div>
-      </div>
+      <div><div class="side-title">SHAYAN_EXPLORER</div><div class="side-sub">API MARKETPLACE</div></div>
     </div>
     <button class="nav-item active" data-view="overview"><span>◈</span> Overview</button>
     <button class="nav-item" data-view="keys"><span>🔑</span> API Keys</button>
+    <button class="nav-item" data-view="products"><span>📦</span> API Products</button>
+    <button class="nav-item" data-view="users"><span>👥</span> Customers</button>
+    <button class="nav-item" data-view="orders"><span>🛒</span> Orders</button>
+    <button class="nav-item" data-view="resellers"><span>💼</span> Resellers</button>
+    <button class="nav-item" data-view="tutorials"><span>🎬</span> Tutorials</button>
     <button class="nav-item" data-view="logs"><span>▤</span> Request Logs</button>
-    <button class="nav-item" data-view="revenue"><span>₹</span> Revenue</button>
     <button class="nav-item" data-view="docs"><span>❰❱</span> API Docs</button>
-    <button class="nav-item admin-only" data-view="members" style="display:none"><span>👥</span> Members</button>
+    <button class="nav-item" data-view="settings"><span>⚙️</span> Bot Settings</button>
     <div class="side-foot">
-      <div class="dev">API DEVELOPER<br><b>SHAYAN_EXPLORER</b></div>
+      <div class="dev">DEVELOPED BY<br><b>SHAYAN_EXPLORER</b></div>
       <a class="btn ghost" href="/admin/logout" onclick="sessionStorage.removeItem('auth')" style="text-align:center;text-decoration:none">LOGOUT</a>
     </div>
   </aside>
-  <div class="overlay" id="overlay"></div>
   <div class="main">
     <header class="topbar">
-      <button class="icon-btn" id="menuBtn" aria-label="menu">☰</button>
-      <div class="top-brand">CONTROL CENTER<small>SHAYAN_EXPLORER · OSINT API</small></div>
+      <button class="icon-btn" id="menuBtn">☰</button>
+      <div class="top-brand">CONTROL CENTER<small>SHAYAN_EXPLORER · API MARKETPLACE</small></div>
       <div class="top-spacer"></div>
-      <div class="chip">SYSTEM ONLINE</div>
-      <div class="menu3-wrap">
-        <button class="icon-btn-3dot" id="menu3Btn" aria-label="more">⋮</button>
-        <div class="menu3" id="menu3">
-          <button class="mi" onclick="refreshCurrent()"><span class="ic">🔄</span> Refresh</button>
-          <button class="mi" onclick="copyAdminUrl()"><span class="ic">🔗</span> Copy Admin URL</button>
-          <button class="mi" onclick="showView('docs');closeMenu3()"><span class="ic">❰❱</span> API Docs</button>
-          <button class="mi admin-only" onclick="openTgModal();closeMenu3()" style="display:none"><span class="ic">🤖</span> Connect Telegram Bot</button>
-          <div class="sep"></div>
-          <a class="mi danger" href="/admin/logout" onclick="sessionStorage.removeItem('auth')"><span class="ic">🚪</span> Logout</a>
-        </div>
-      </div>
+      <div class="chip" id="statusChip">● ONLINE</div>
     </header>
     <div class="content">
+
+      <!-- OVERVIEW -->
       <section class="view active" id="view-overview">
         <div class="grid g4">
+          <div class="card"><h3>Total Users</h3><div class="big" id="s-users">—</div><div class="sub" id="s-users-sub">&nbsp;</div></div>
+          <div class="card"><h3>Total Orders</h3><div class="big" id="s-orders">—</div><div class="sub" id="s-orders-sub">&nbsp;</div></div>
+          <div class="card"><h3>Total Revenue</h3><div class="big" id="s-revenue">—</div><div class="sub" id="s-revenue-sub">&nbsp;</div></div>
+          <div class="card"><h3>Wallet Deposits</h3><div class="big" id="s-wallet">—</div><div class="sub">lifetime</div></div>
+        </div>
+        <div class="grid g4" style="margin-top:16px">
           <div class="card"><h3>Total Keys</h3><div class="big" id="s-keys">—</div><div class="sub" id="s-keys-sub">&nbsp;</div></div>
-          <div class="card"><h3>Active Keys</h3><div class="big" id="s-active">—</div><div class="sub" id="s-active-sub">&nbsp;</div></div>
-          <div class="card"><h3>Total Requests</h3><div class="big" id="s-req">—</div><div class="sub" id="s-req-sub">&nbsp;</div></div>
-          <div class="card"><h3>Total Revenue</h3><div class="big" id="s-rev">—</div><div class="sub" id="s-rev-sub">&nbsp;</div></div>
+          <div class="card"><h3>Active Keys</h3><div class="big" id="s-active">—</div><div class="sub">usable now</div></div>
+          <div class="card"><h3>Resellers</h3><div class="big" id="s-resellers">—</div><div class="sub" id="s-resellers-sub">&nbsp;</div></div>
+          <div class="card"><h3>Today Revenue</h3><div class="big" id="s-today-rev">—</div><div class="sub" id="s-today-orders">&nbsp;</div></div>
         </div>
         <div class="panel">
           <div class="panel-head">
-            <h2>REVENUE · LAST 14 DAYS</h2>
-            <div class="spacer"></div>
+            <h2>⚡ QUICK ACTIONS</h2><div class="spacer"></div>
             <button class="btn ghost sm" onclick="loadOverview()">REFRESH</button>
           </div>
-          <div class="chart" id="revChart"></div>
-        </div>
-        <div class="panel">
-          <div class="panel-head"><h2>QUICK ACTIONS</h2></div>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
-            <button class="btn" onclick="openKeyModal()">+ GENERATE KEY</button>
-            <button class="btn ghost" onclick="showView('keys')">MANAGE KEYS</button>
-            <button class="btn ghost" onclick="showView('logs')">VIEW LOGS</button>
-            <button class="btn ghost" onclick="showView('docs')">API DOCS</button>
-            <button class="btn ghost admin-only" style="display:none" onclick="openTgModal()">🤖 CONNECT TELEGRAM</button>
+            <button class="btn" onclick="showView('settings')">⚙️ BOT SETTINGS</button>
+            <button class="btn ghost" onclick="showView('products')">📦 MANAGE PRODUCTS</button>
+            <button class="btn ghost" onclick="showView('users')">👥 CUSTOMERS</button>
+            <button class="btn ghost" onclick="showView('orders')">🛒 ORDERS</button>
+            <button class="btn ghost" onclick="showView('resellers')">💼 RESELLERS</button>
+            <button class="btn ghost" onclick="showView('tutorials')">🎬 TUTORIALS</button>
           </div>
         </div>
       </section>
+
+      <!-- KEYS -->
       <section class="view" id="view-keys">
         <div class="panel" style="margin-top:0">
           <div class="panel-head">
-            <h2>API KEY HISTORY</h2>
-            <div class="spacer"></div>
-            <input class="search" id="keySearch" placeholder="Search key / name / tool..." oninput="loadKeys()">
+            <h2>API KEYS</h2><div class="spacer"></div>
+            <input class="search" id="keySearch" placeholder="Search..." oninput="loadKeys()">
             <button class="btn" onclick="openKeyModal()">+ GENERATE KEY</button>
           </div>
-          <div class="tbl-wrap">
-            <table>
-              <thead><tr>
-                <th>Key</th><th>Name</th><th>Tools</th><th>Expiry</th>
-                <th>Used / Limit</th><th>Price</th><th>By</th><th>Status</th><th>Actions</th>
-              </tr></thead>
-              <tbody id="keysBody"><tr><td colspan="9" class="empty">Loading…</td></tr></tbody>
-            </table>
-          </div>
+          <div class="tbl-wrap"><table>
+            <thead><tr><th>Key</th><th>Name</th><th>Tools</th><th>Expiry</th><th>Used/Limit</th><th>Price</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody id="keysBody"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
+          </table></div>
         </div>
       </section>
+
+      <!-- PRODUCTS -->
+      <section class="view" id="view-products">
+        <div class="panel" style="margin-top:0">
+          <div class="panel-head">
+            <h2>API PRODUCTS</h2><div class="spacer"></div>
+            <button class="btn" onclick="openProductModal()">+ ADD PRODUCT</button>
+          </div>
+          <div class="tbl-wrap"><table>
+            <thead><tr><th>ID</th><th>Name</th><th>Endpoints</th><th>1D</th><th>1W</th><th>1M</th><th>3M</th><th>LT</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody id="productsBody"><tr><td colspan="10" class="empty">Loading…</td></tr></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- USERS -->
+      <section class="view" id="view-users">
+        <div class="panel" style="margin-top:0">
+          <div class="panel-head">
+            <h2>CUSTOMERS</h2><div class="spacer"></div>
+            <input class="search" id="userSearch" placeholder="Search tg_id / username..." oninput="loadUsers()">
+            <button class="btn ghost" onclick="loadUsers()">REFRESH</button>
+          </div>
+          <div class="tbl-wrap"><table>
+            <thead><tr><th>TG ID</th><th>Username</th><th>Name</th><th>Wallet</th><th>Reseller</th><th>Joined</th><th>Actions</th></tr></thead>
+            <tbody id="usersBody"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- ORDERS -->
+      <section class="view" id="view-orders">
+        <div class="panel" style="margin-top:0">
+          <div class="panel-head">
+            <h2>ORDERS</h2><div class="spacer"></div>
+            <input class="search" id="orderSearch" placeholder="Search..." oninput="loadOrders()">
+            <button class="btn ghost" onclick="loadOrders()">REFRESH</button>
+          </div>
+          <div class="tbl-wrap"><table>
+            <thead><tr><th>ID</th><th>User</th><th>Product</th><th>Plan</th><th>Amount</th><th>Key</th><th>Expiry</th><th>Date</th></tr></thead>
+            <tbody id="ordersBody"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- RESELLERS -->
+      <section class="view" id="view-resellers">
+        <div class="panel" style="margin-top:0">
+          <div class="panel-head">
+            <h2>RESELLERS</h2><div class="spacer"></div>
+            <button class="btn ghost" onclick="loadResellers()">REFRESH</button>
+          </div>
+          <div class="tbl-wrap"><table>
+            <thead><tr><th>TG ID</th><th>Username</th><th>Wallet</th><th>Status</th><th>Joined</th><th>Actions</th></tr></thead>
+            <tbody id="resellersBody"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- TUTORIALS -->
+      <section class="view" id="view-tutorials">
+        <div class="panel" style="margin-top:0">
+          <div class="panel-head">
+            <h2>TUTORIAL VIDEOS</h2><div class="spacer"></div>
+            <button class="btn ghost" onclick="loadTutorials()">REFRESH</button>
+          </div>
+          <p style="font-size:11.5px;color:var(--mut);margin-bottom:14px">
+            💡 Upload tutorial videos via the Telegram bot — just send a video message while logged in as admin chat. They are saved automatically.
+          </p>
+          <div id="tutorialsBody"><div class="empty">Loading…</div></div>
+        </div>
+      </section>
+
+      <!-- LOGS -->
       <section class="view" id="view-logs">
         <div class="panel" style="margin-top:0">
           <div class="panel-head">
-            <h2>REQUEST LOGS</h2>
-            <div class="spacer"></div>
+            <h2>REQUEST LOGS</h2><div class="spacer"></div>
             <input class="search" id="logSearch" placeholder="Search..." oninput="loadLogs()">
             <button class="btn ghost" onclick="loadLogs()">REFRESH</button>
           </div>
-          <div class="tbl-wrap">
-            <table>
-              <thead><tr><th>Time</th><th>Key</th><th>Name</th><th>Tool</th><th>Query</th><th>IP</th><th>Status</th></tr></thead>
-              <tbody id="logsBody"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
-            </table>
-          </div>
+          <div class="tbl-wrap"><table>
+            <thead><tr><th>Time</th><th>Key</th><th>Tool</th><th>Query</th><th>IP</th><th>Status</th></tr></thead>
+            <tbody id="logsBody"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+          </table></div>
         </div>
       </section>
-      <section class="view" id="view-revenue">
-        <div class="panel" style="margin-top:0">
-          <div class="panel-head">
-            <h2>REVENUE ANALYTICS</h2>
-            <div class="spacer"></div>
-            <select id="revRange" style="max-width:170px" onchange="loadRevenue()">
-              <option value="today">Today</option>
-              <option value="7d">Last 7 Days</option>
-              <option value="30d" selected>Last 30 Days</option>
-              <option value="90d">Last 90 Days</option>
-              <option value="1y">Last 1 Year</option>
-              <option value="all">All Time</option>
-            </select>
-          </div>
-          <div class="grid g3">
-            <div class="card"><h3>Revenue (Range)</h3><div class="big" id="r-range">₹0</div><div class="sub">selected period</div></div>
-            <div class="card"><h3>Revenue (All Time)</h3><div class="big" id="r-total">₹0</div><div class="sub">lifetime earnings</div></div>
-            <div class="card"><h3>Keys Sold</h3><div class="big" id="r-count">0</div><div class="sub">total keys</div></div>
-          </div>
-          <div class="chart" id="revChart2" style="margin-top:16px"></div>
-        </div>
-      </section>
+
+      <!-- DOCS -->
       <section class="view" id="view-docs">
         <div class="panel" style="margin-top:0">
           <div class="panel-head">
-            <h2>API ENDPOINTS</h2>
-            <div class="spacer"></div>
+            <h2>API DOCS</h2><div class="spacer"></div>
             <button class="btn ghost sm" onclick="copyBaseUrl()">COPY BASE URL</button>
           </div>
-          <p style="font-size:11.5px;color:var(--mut);margin:0 0 14px">
+          <p style="font-size:11.5px;color:var(--mut);margin-bottom:14px">
             Base URL: <span class="mono" id="baseUrl"></span> · Pass your key as <b>key</b> query parameter.
           </p>
           <div id="docsList"></div>
         </div>
       </section>
-      <section class="view" id="view-members">
+
+      <!-- SETTINGS -->
+      <section class="view" id="view-settings">
         <div class="panel" style="margin-top:0">
-          <div class="panel-head">
-            <h2>MEMBERS · Via Telegram Bot</h2>
-            <div class="spacer"></div>
-            <input class="search" id="memberSearch" placeholder="Search..." oninput="loadMembers()">
-            <button class="btn ghost" onclick="openTgModal()">🤖 TELEGRAM BOT</button>
+          <div class="panel-head"><h2>⚙️ BOT SETTINGS</h2></div>
+
+          <div style="padding:14px;border-radius:12px;background:rgba(0,229,255,.06);border:1px solid rgba(0,229,255,.15);margin-bottom:16px">
+            <div style="display:flex;align-items:center;gap:14px">
+              <div><b style="color:var(--cyan)">🔧 MAINTENANCE MODE</b><br>
+                <span style="font-size:11px;color:var(--mut)">Turn ON to hide menus & block API calls</span></div>
+              <div class="spacer" style="flex:1"></div>
+              <label class="toggle"><input type="checkbox" id="maintToggle" onchange="toggleMaintenance()"><span class="slider"></span></label>
+            </div>
           </div>
-          <div class="tbl-wrap">
-            <table>
-              <thead><tr>
-                <th>Username</th><th>Name</th><th>Status</th>
-                <th>Created</th><th>Expires</th><th>Last Login</th><th>Created By</th><th>Actions</th>
-              </tr></thead>
-              <tbody id="membersBody"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
-            </table>
+
+          <label class="fl">🤖 BOT TOKEN (from @BotFather)</label>
+          <div style="display:flex;gap:8px">
+            <input id="tgToken" placeholder="123456:ABC-DEF..." type="password">
+            <button class="btn" onclick="saveTgToken(this)">SAVE & VERIFY</button>
           </div>
+          <div id="tgTokenStatus" style="font-size:11px;color:var(--mut);margin-top:6px">&nbsp;</div>
+
+          <label class="fl">💬 ADMIN CHAT ID (from @userinfobot)</label>
+          <div style="display:flex;gap:8px">
+            <input id="tgChat" placeholder="123456789">
+            <button class="btn" onclick="saveTgChat(this)">SAVE</button>
+          </div>
+
+          <label class="fl">📢 CHANNEL ID (optional — purchase notifications)</label>
+          <div style="display:flex;gap:8px">
+            <input id="tgChannel" placeholder="-1001234567890">
+            <button class="btn" onclick="saveTgChannel(this)">SAVE</button>
+          </div>
+
+          <label class="fl">🆘 SUPPORT USERNAME</label>
+          <div style="display:flex;gap:8px">
+            <input id="supportUser" placeholder="asgardx5">
+            <button class="btn" onclick="saveSupport(this)">SAVE</button>
+          </div>
+
+          <label class="fl">💰 RESELLER MONTHLY PRICE (₹)</label>
+          <div style="display:flex;gap:8px">
+            <input id="resellerPrice" type="number" placeholder="149" value="149">
+            <button class="btn" onclick="saveResellerPrice(this)">SAVE</button>
+          </div>
+
+          <label class="fl">🌐 PUBLIC BASE URL</label>
+          <div style="display:flex;gap:8px">
+            <input id="publicUrl" placeholder="https://your-app.up.railway.app">
+            <button class="btn" onclick="savePublicUrl(this)">SAVE</button>
+          </div>
+
+          <hr style="margin:20px 0;border:0;border-top:1px solid var(--line)">
+          <h3 style="font-size:12px;letter-spacing:2px;margin-bottom:12px;color:var(--cyan)">💳 RAZORPAY PAYMENT GATEWAY</h3>
+          <label class="fl">RAZORPAY KEY ID</label>
+          <input id="rpKeyId" placeholder="rzp_live_... or rzp_test_...">
+          <label class="fl">RAZORPAY KEY SECRET</label>
+          <input id="rpKeySecret" placeholder="Your secret key" type="password">
+          <div style="margin-top:10px"><button class="btn green" onclick="saveRazorpay(this)">SAVE RAZORPAY KEYS</button></div>
+          <div style="font-size:11px;color:var(--mut);margin-top:8px">
+            💡 Get keys from <b>Razorpay Dashboard → Settings → API Keys</b>. QR codes will be generated automatically for Add Fund.
+          </div>
+
+          <hr style="margin:20px 0;border:0;border-top:1px solid var(--line)">
+          <h3 style="font-size:12px;letter-spacing:2px;margin-bottom:12px;color:var(--cyan)">🚀 BOT CONTROL</h3>
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <button class="btn green" onclick="installBot(this)">▶ START 24/7 BOT (POLLING)</button>
+            <button class="btn ghost" onclick="testBot(this)">🧪 SEND TEST</button>
+            <button class="btn ghost" onclick="showTgStatus()">📊 STATUS</button>
+          </div>
+          <div id="botStatus" style="font-size:11px;color:var(--mut);margin-top:10px">&nbsp;</div>
         </div>
       </section>
+
     </div>
   </div>
 </div>
 
-<div class="modal" id="keyModal">
-  <div class="modal-box">
-    <h2 id="modalTitle">GENERATE API KEY</h2>
-    <p class="hint">Custom key or auto-generated · choose tools · set expiry & limit</p>
-    <label class="fl">API Key (custom or random)</label>
-    <div style="display:flex;gap:8px">
-      <input id="kKey" placeholder="Leave empty for auto key">
-      <button class="btn ghost" style="flex:0 0 auto" onclick="randomKey()">🎲 RANDOM</button>
-    </div>
-    <label class="fl">Key Name</label>
-    <input id="kName" placeholder="e.g. customer name / label">
-    <label class="fl">Developer Name / "By" (Optional)</label>
-    <input id="kByName" placeholder="SHAYAN_EXPLORER (default)">
-    <div class="row2">
-      <div><label class="fl">Request Limit (0 = unlimited)</label><input id="kLimit" type="number" min="0" value="0"></div>
-      <div><label class="fl">Price (₹)</label><input id="kPrice" type="number" min="0" step="1" value="0"></div>
-    </div>
-    <label class="fl">Expiry Date &amp; Time (LOCAL time)</label>
-    <input id="kExpiry" type="datetime-local">
-    <div class="quick">
-      <button class="btn ghost sm" onclick="setExpiry(3600000)">+1 HOUR</button>
-      <button class="btn ghost sm" onclick="setExpiry(21600000)">+6 HOURS</button>
-      <button class="btn ghost sm" onclick="setExpiry(86400000)">+1 DAY</button>
-      <button class="btn ghost sm" onclick="setExpiry(604800000)">+7 DAYS</button>
-      <button class="btn ghost sm" onclick="setExpiry(2592000000)">+30 DAYS</button>
-    </div>
-    <label class="fl" style="display:flex;align-items:center;gap:10px">
-      <span>Allowed Tools</span>
-      <button class="btn ghost sm" type="button" onclick="toggleAllTools()" id="selAllBtn">SELECT ALL</button>
-    </label>
-    <div class="toolgrid" id="toolGrid"></div>
-    <label class="fl">Note</label>
-    <input id="kNote" placeholder="optional note">
-    <div style="display:flex;gap:10px;margin-top:22px">
-      <button class="btn" style="flex:1" id="saveKeyBtn" onclick="saveKey()">GENERATE KEY</button>
-      <button class="btn ghost" style="flex:0 0 auto" onclick="closeModal('keyModal')">CANCEL</button>
-    </div>
+<!-- Modals -->
+<div class="modal" id="keyModal"><div class="modal-box">
+  <h2 id="modalTitle">GENERATE API KEY</h2>
+  <p class="hint">Custom or auto-generated key</p>
+  <label class="fl">API Key</label>
+  <div style="display:flex;gap:8px"><input id="kKey" placeholder="Leave empty for auto"><button class="btn ghost" onclick="randomKey()">🎲 RANDOM</button></div>
+  <label class="fl">Name</label><input id="kName" placeholder="customer name">
+  <label class="fl">By (developer name)</label><input id="kByName" placeholder="SHAYAN_EXPLORER">
+  <div class="row2">
+    <div><label class="fl">Req Limit (0=unlimited)</label><input id="kLimit" type="number" value="0"></div>
+    <div><label class="fl">Price (₹)</label><input id="kPrice" type="number" value="0"></div>
   </div>
-</div>
-
-<div class="modal" id="tgModal">
-  <div class="modal-box">
-    <h2>🤖 CONNECT TELEGRAM BOT</h2>
-    <p class="hint">Bot runs 24/7 via polling — no public URL needed!</p>
-
-    <div class="wiz-step" id="wiz1">
-      <div class="sh"><div class="n">1</div><div class="t">BOT TOKEN</div></div>
-      <input id="tgTokenInput" placeholder="123456:ABC-DEF...">
-      <div style="display:flex;gap:8px;margin-top:8px">
-        <button class="btn" style="flex:1" onclick="saveTgToken()">SAVE & VERIFY</button>
-      </div>
-      <div class="status" id="tgTokenStatus">Get token from @BotFather (already pre-filled)</div>
-    </div>
-
-    <div class="wiz-step" id="wiz2">
-      <div class="sh"><div class="n">2</div><div class="t">YOUR CHAT ID</div></div>
-      <input id="tgChatInput" placeholder="123456789">
-      <div style="display:flex;gap:8px;margin-top:8px">
-        <button class="btn" style="flex:1" onclick="saveTgChat()">SAVE CHAT ID</button>
-      </div>
-      <div class="status" id="tgChatStatus">Get chat ID from @userinfobot</div>
-    </div>
-
-    <div class="wiz-step" id="wiz3">
-      <div class="sh"><div class="n">3</div><div class="t">PUBLIC URL (optional)</div></div>
-      <input id="tgPublicInput" placeholder="https://your-app.up.railway.app">
-      <div style="display:flex;gap:8px;margin-top:8px">
-        <button class="btn" style="flex:1" onclick="saveTgPublic()">SAVE URL</button>
-        <button class="btn ghost" onclick="autofillPublic()">USE THIS URL</button>
-      </div>
-      <div class="status" id="tgPublicStatus">Only needed if you use webhooks instead of polling</div>
-    </div>
-
-    <div class="wiz-step" id="wiz4">
-      <div class="sh"><div class="n">4</div><div class="t">START 24/7 BOT</div></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn green" style="flex:1;min-width:180px" onclick="installBot()">START BOT (POLLING)</button>
-        <button class="btn ghost" onclick="testBot()">SEND TEST</button>
-      </div>
-      <div class="status" id="tgInstallStatus">After start, open Telegram & send /generate_key</div>
-    </div>
-
-    <div style="margin-top:16px;padding:12px;border-radius:12px;background:rgba(0,229,255,.06);border:1px solid rgba(0,229,255,.15);font-size:11px;color:var(--mut);line-height:1.8">
-      <b style="color:var(--cyan)">🤖 Bot Commands:</b><br>
-      <code>/generate_key [password] [username] [time]</code> — one-line create<br>
-      <code>/generatekey</code> — step-by-step wizard<br>
-      <code>/listmembers</code> — show latest members<br>
-      <code>/help</code> — commands<br><br>
-      <b>Time formats:</b> <code>30s</code> · <code>5m</code> · <code>2h</code> · <code>7d</code> · <code>1y</code>
-    </div>
-
-    <div style="display:flex;justify-content:flex-end;margin-top:16px">
-      <button class="btn ghost" onclick="closeModal('tgModal')">CLOSE</button>
-    </div>
+  <label class="fl">Expiry</label><input id="kExpiry" type="datetime-local">
+  <div class="quick">
+    <button class="btn ghost sm" onclick="setExpiry(3600000)">+1h</button>
+    <button class="btn ghost sm" onclick="setExpiry(86400000)">+1d</button>
+    <button class="btn ghost sm" onclick="setExpiry(604800000)">+7d</button>
+    <button class="btn ghost sm" onclick="setExpiry(2592000000)">+30d</button>
   </div>
-</div>
+  <label class="fl">Allowed Tools</label>
+  <div class="toolgrid" id="toolGrid"></div>
+  <label class="fl">Note</label><input id="kNote" placeholder="optional">
+  <div style="display:flex;gap:10px;margin-top:20px">
+    <button class="btn" style="flex:1" id="saveKeyBtn" onclick="saveKey()">SAVE</button>
+    <button class="btn ghost" onclick="closeModal('keyModal')">CANCEL</button>
+  </div>
+</div></div>
+
+<div class="modal" id="productModal"><div class="modal-box">
+  <h2 id="pModalTitle">ADD API PRODUCT</h2>
+  <p class="hint">This will appear in the bot's API Shop</p>
+  <label class="fl">Name</label><input id="pName" placeholder="e.g. Instagram Info API">
+  <label class="fl">Description</label><input id="pDesc" placeholder="Brief description">
+  <label class="fl">Endpoints (comma separated tool IDs)</label>
+  <input id="pEndpoints" placeholder="insta,email,number · or 'all'">
+  <div class="row2">
+    <div><label class="fl">1 Day ₹</label><input id="p1d" type="number" value="0"></div>
+    <div><label class="fl">1 Week ₹</label><input id="p1w" type="number" value="0"></div>
+  </div>
+  <div class="row2">
+    <div><label class="fl">1 Month ₹</label><input id="p1m" type="number" value="0"></div>
+    <div><label class="fl">3 Months ₹</label><input id="p3m" type="number" value="0"></div>
+  </div>
+  <label class="fl">Lifetime ₹</label><input id="pLt" type="number" value="0">
+  <div style="display:flex;gap:10px;margin-top:20px">
+    <button class="btn" style="flex:1" id="saveProductBtn" onclick="saveProduct()">SAVE</button>
+    <button class="btn ghost" onclick="closeModal('productModal')">CANCEL</button>
+  </div>
+</div></div>
+
+<div class="modal" id="fundModal"><div class="modal-box">
+  <h2 id="fundTitle">ADD FUND</h2>
+  <p class="hint">Manually adjust a user's wallet balance</p>
+  <label class="fl">Telegram ID</label><input id="fTgId" type="number" placeholder="e.g. 123456789">
+  <label class="fl">Amount (₹)</label><input id="fAmount" type="number" min="1" placeholder="100">
+  <label class="fl">Action</label>
+  <select id="fAction"><option value="add">➕ Add Fund</option><option value="deduct">➖ Remove Fund</option></select>
+  <div style="display:flex;gap:10px;margin-top:20px">
+    <button class="btn" style="flex:1" onclick="submitFund(this)">SUBMIT</button>
+    <button class="btn ghost" onclick="closeModal('fundModal')">CANCEL</button>
+  </div>
+</div></div>
 
 <script>
-if (!sessionStorage.getItem('auth')) {
-  location.replace('/admin/login');
-}
-
+if (!sessionStorage.getItem('auth')) location.replace('/admin/login');
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let TOOLS = []; let EDIT_ID = null; let ME = {role:'member'}; let REFRESH_TIMER = null;
-
-function localDateTimeToMs(s){
-  if(!s) return NaN;
-  const [datePart, timePart] = s.split('T');
-  if(!datePart || !timePart) return NaN;
-  const [y, mo, d] = datePart.split('-').map(Number);
-  const bits = timePart.split(':').map(Number);
-  const h = bits[0] || 0, mi = bits[1] || 0, sec = bits[2] || 0;
-  return new Date(y, mo - 1, d, h, mi, sec, 0).getTime();
-}
 
 function toast(msg, type='ok'){
-  const d = document.createElement('div');
-  d.className = 'toast ' + type; d.textContent = msg;
+  const d = document.createElement('div'); d.className = 'toast ' + type; d.textContent = msg;
   $('#toasts').appendChild(d);
-  setTimeout(()=>{ d.style.opacity='0'; d.style.transform='translateX(30px)'; d.style.transition='.3s'; }, 2600);
+  setTimeout(()=>{ d.style.opacity='0'; d.style.transition='.3s'; }, 2600);
   setTimeout(()=> d.remove(), 3000);
 }
 async function jget(url){
@@ -1731,189 +2184,90 @@ async function jget(url){
   if(r.status === 401){ sessionStorage.removeItem('auth'); location.replace('/admin/login'); return null; }
   try { return await r.json(); } catch(e){ return {ok:false, error:'Bad response'}; }
 }
-async function jsend(url, method, body, btnEl){
-  if(btnEl){ btnEl.classList.add('loading'); btnEl.disabled = true; }
+async function jsend(url, method, body, btn){
+  if(btn){ btn.classList.add('loading'); btn.disabled = true; }
   try {
-    const r = await fetch(url, {
-      method, credentials:'same-origin',
-      headers:{'Content-Type':'application/json'},
-      body: JSON.stringify(body || {})
-    });
+    const r = await fetch(url, { method, credentials:'same-origin', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{}) });
     if(r.status === 401){ sessionStorage.removeItem('auth'); location.replace('/admin/login'); return null; }
     try { return await r.json(); } catch(e){ return {ok:false, error:'Bad response'}; }
-  } finally {
-    if(btnEl){ btnEl.classList.remove('loading'); btnEl.disabled = false; }
+  } finally { if(btn){ btn.classList.remove('loading'); btn.disabled = false; } }
+}
+async function copyText(t){
+  try { await navigator.clipboard.writeText(t); toast('Copied ✅'); } catch(e){
+    const ta = document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); ta.remove(); toast('Copied ✅');
   }
 }
-async function copyText(text){
-  try { await navigator.clipboard.writeText(text); toast('Copied ✅','ok'); return true; }
-  catch(e){
-    const ta = document.createElement('textarea');
-    ta.value = text; ta.style.position='fixed'; ta.style.opacity='0';
-    document.body.appendChild(ta); ta.select();
-    try { document.execCommand('copy'); toast('Copied ✅','ok'); }
-    catch(_){ toast('Copy failed','err'); }
-    document.body.removeChild(ta);
-  }
-}
-function copyAdminUrl(){ copyText(location.origin + '/admin'); }
-function copyBaseUrl(){ copyText(location.origin + '/api'); }
 
-function animateCount(el, target, prefix='', suffix=''){
-  if(!el) return;
-  const start = 0;
-  const dur = 800; const t0 = performance.now();
-  function step(t){
-    const p = Math.min(1, (t - t0) / dur);
-    const eased = 1 - Math.pow(1 - p, 3);
-    const v = start + (target - start) * eased;
-    el.textContent = prefix + (Number.isInteger(target) ? Math.round(v) : v.toFixed(2)) + suffix;
-    if(p < 1) requestAnimationFrame(step);
-    else el.textContent = prefix + target + suffix;
-  }
-  requestAnimationFrame(step);
-}
-
-(function(){
-  const c = document.getElementById('snow'); if(!c) return;
-  const ctx = c.getContext('2d');
-  let W, H;
-  function resize(){ W = c.width = innerWidth; H = c.height = innerHeight; }
-  resize(); addEventListener('resize', resize);
-  const flakes = Array.from({length:60}, () => ({x:Math.random()*W,y:Math.random()*H,r:Math.random()*2.2+.3,dx:Math.random()*.4-.2,dy:Math.random()*.35+.15,o:Math.random()*.55+.2}));
-  function tick(){
-    ctx.clearRect(0,0,W,H);
-    for(const f of flakes){
-      ctx.beginPath(); ctx.arc(f.x,f.y,f.r,0,Math.PI*2);
-      ctx.fillStyle = `rgba(220,240,255,${f.o})`; ctx.fill();
-      f.x += f.dx; f.y += f.dy;
-      if(f.y > H+5){ f.y = -5; f.x = Math.random()*W; }
-      if(f.x < -5) f.x = W;
-      if(f.x > W+5) f.x = 0;
-    }
-    requestAnimationFrame(tick);
-  }
-  tick();
-})();
-
-const menu3 = $('#menu3'), menu3Btn = $('#menu3Btn');
-function closeMenu3(){ menu3.classList.remove('show'); }
-menu3Btn.addEventListener('click', e => { e.stopPropagation(); menu3.classList.toggle('show'); });
-document.addEventListener('click', e => {
-  if(!menu3.contains(e.target) && e.target !== menu3Btn) closeMenu3();
-});
-function refreshCurrent(){
-  const active = document.querySelector('.view.active');
-  const id = active ? active.id.replace('view-','') : 'overview';
-  if(id === 'overview') loadOverview();
-  else if(id === 'keys') loadKeys();
-  else if(id === 'logs') loadLogs();
-  else if(id === 'revenue') loadRevenue();
-  else if(id === 'docs') renderDocs();
-  else if(id === 'members') loadMembers();
-  toast('Refreshed','ok'); closeMenu3();
-}
-
-const sidebar = $('#sidebar'), overlay = $('#overlay');
-function openMenu(){ sidebar.classList.add('open'); overlay.classList.add('show'); }
-function closeMenu(){ sidebar.classList.remove('open'); overlay.classList.remove('show'); }
-$('#menuBtn').addEventListener('click', ()=>{
-  if(sidebar.classList.contains('open')) closeMenu(); else openMenu();
-});
-overlay.addEventListener('click', closeMenu);
+const sidebar = $('#sidebar');
+$('#menuBtn').addEventListener('click', ()=> sidebar.classList.toggle('open'));
 $$('.nav-item').forEach(b => b.addEventListener('click', ()=> showView(b.dataset.view)));
 
 function showView(name){
   $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-'+name));
   $$('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === name));
-  closeMenu();
-  if(name === 'overview') loadOverview();
-  if(name === 'keys') loadKeys();
-  if(name === 'logs') loadLogs();
-  if(name === 'revenue') loadRevenue();
-  if(name === 'docs') renderDocs();
-  if(name === 'members') loadMembers();
+  sidebar.classList.remove('open');
+  const loaders = {overview:loadOverview, keys:loadKeys, products:loadProducts, users:loadUsers,
+    orders:loadOrders, resellers:loadResellers, tutorials:loadTutorials, logs:loadLogs,
+    docs:renderDocs, settings:loadSettings};
+  if(loaders[name]) loaders[name]();
 }
 
-function startAutoRefresh(){
-  if(REFRESH_TIMER) clearInterval(REFRESH_TIMER);
-  REFRESH_TIMER = setInterval(() => {
-    const active = document.querySelector('.view.active');
-    if(!active) return;
-    const id = active.id.replace('view-','');
-    if(id === 'keys') loadKeys();
-    else if(id === 'members') loadMembers();
-    else if(id === 'overview') loadOverview();
-  }, 15000);
-}
+function closeModal(id){ $('#'+id).classList.remove('show'); document.body.style.overflow = ''; }
 
 async function loadOverview(){
-  const d = await jget('/admin/api/stats?range=30d');
+  const d = await jget('/admin/api/stats');
   if(!d || !d.ok) return;
-  animateCount($('#s-keys'), d.total_keys);
+  $('#s-users').textContent = d.total_users;
+  $('#s-users-sub').textContent = d.total_resellers + ' resellers · ' + d.pending_resellers + ' pending';
+  $('#s-orders').textContent = d.total_orders;
+  $('#s-orders-sub').textContent = d.today_orders + ' today';
+  $('#s-revenue').textContent = '₹' + (d.total_revenue||0).toFixed(2);
+  $('#s-revenue-sub').textContent = '₹' + (d.today_revenue||0).toFixed(2) + ' today';
+  $('#s-wallet').textContent = '₹' + (d.total_wallet_deposit||0).toFixed(2);
+  $('#s-keys').textContent = d.total_keys;
   $('#s-keys-sub').textContent = d.suspended_keys + ' suspended · ' + d.expired_keys + ' expired';
-  animateCount($('#s-active'), d.active_keys);
-  $('#s-active-sub').textContent = 'currently usable';
-  animateCount($('#s-req'), d.total_requests);
-  $('#s-req-sub').textContent = d.today_requests + ' today';
-  animateCount($('#s-rev'), d.revenue_total, '₹');
-  $('#s-rev-sub').textContent = '₹' + d.revenue_range + ' in last 30 days';
-  drawChart('#revChart', d.series);
-}
-function drawChart(sel, series){
-  const el = $(sel); if(!el) return;
-  if(!series || !series.length){ el.innerHTML = '<div class="empty">No data</div>'; return; }
-  const max = Math.max(1, ...series.map(s => s.amount));
-  el.innerHTML = series.map(s => {
-    const h = Math.max(4, Math.round((s.amount / max) * 120));
-    return '<div class="bar" style="height:'+h+'px" title="'+esc(s.date)+' · ₹'+s.amount+' · '+s.count+' keys"><span>'+esc(s.date.slice(5))+'</span></div>';
-  }).join('');
+  $('#s-active').textContent = d.active_keys;
+  $('#s-resellers').textContent = d.total_resellers;
+  $('#s-resellers-sub').textContent = d.pending_resellers + ' pending';
+  $('#s-today-rev').textContent = '₹' + (d.today_revenue||0).toFixed(2);
+  $('#s-today-orders').textContent = d.today_orders + ' orders today';
+  const chip = $('#statusChip');
+  if(d.maintenance){ chip.classList.add('maint'); chip.textContent = '● MAINTENANCE'; }
+  else { chip.classList.remove('maint'); chip.textContent = '● ONLINE'; }
 }
 
 async function loadKeys(){
-  const tb = $('#keysBody');
-  if(!tb.dataset.loaded){
-    tb.innerHTML = '<tr><td colspan="9" style="padding:20px"><div class="skel" style="margin-bottom:8px"></div><div class="skel" style="margin-bottom:8px;width:80%"></div><div class="skel" style="width:60%"></div></td></tr>';
-  }
   const q = $('#keySearch').value.trim();
   const d = await jget('/admin/api/keys?q=' + encodeURIComponent(q));
   if(!d || !d.ok) return;
-  tb.dataset.loaded = '1';
-
-  if(!d.keys.length){ tb.innerHTML = '<tr><td colspan="9" class="empty">No keys yet. Click "+ GENERATE KEY".</td></tr>'; return; }
-
+  const tb = $('#keysBody');
+  if(!d.keys.length){ tb.innerHTML = '<tr><td colspan="8" class="empty">No keys yet</td></tr>'; return; }
   tb.innerHTML = d.keys.map(k => {
     let badge = '<span class="badge b-active">ACTIVE</span>';
     if(k.expired) badge = '<span class="badge b-exp">EXPIRED</span>';
     else if(k.status !== 'active') badge = '<span class="badge b-susp">SUSPENDED</span>';
-    else if(k.seconds_left != null && k.seconds_left < 3600)
-      badge = '<span class="badge b-warn">EXPIRING</span>';
-
-    const exp = k.expires_at
-      ? (new Date(k.expires_at).toLocaleString() + ' <span style="opacity:.6;font-size:10px">(' + esc(k.expires_human) + ')</span>')
-      : 'Never';
-    const lim = (k.req_limit > 0) ? (k.req_count + ' / ' + k.req_limit) : (k.req_count + ' / ∞');
-    const tools = k.tools === 'all' ? '<b style="color:#22e08a">ALL TOOLS</b>' : esc(k.tools.split(',').join(', '));
-    const byName = k.by_name ? esc(k.by_name) : '<span style="color:#7b93b5">Default</span>';
-
+    const exp = k.expires_at ? (new Date(k.expires_at).toLocaleString() + ' (' + esc(k.expires_human) + ')') : 'Never';
+    const lim = k.req_limit > 0 ? (k.req_count + ' / ' + k.req_limit) : (k.req_count + ' / ∞');
+    const tools = k.tools === 'all' ? '<b style="color:#22e08a">ALL</b>' : esc(k.tools);
     return '<tr>' +
       '<td><span class="mono">'+esc(k.key)+'</span></td>' +
       '<td>'+esc(k.name)+'</td>' +
-      '<td style="font-size:10.6px;max-width:190px">'+tools+'</td>' +
+      '<td style="font-size:10.6px;max-width:170px">'+tools+'</td>' +
       '<td style="font-size:10.6px">'+exp+'</td>' +
-      '<td style="font-size:11px">'+esc(lim)+'</td>' +
-      '<td>₹'+ (k.price||0) +'</td>' +
-      '<td>'+byName+'</td>' +
+      '<td>'+esc(lim)+'</td>' +
+      '<td>₹'+(k.price||0)+'</td>' +
       '<td>'+badge+'</td>' +
       '<td><div class="acts">' +
         '<button class="btn ghost sm" data-act="copy" data-key="'+esc(k.key)+'">COPY</button>' +
         '<button class="btn ghost sm" data-act="edit" data-id="'+k.id+'">EDIT</button>' +
         '<button class="btn amber sm" data-act="reset" data-id="'+k.id+'">RESET</button>' +
-        '<button class="btn green sm" data-act="toggle" data-id="'+k.id+'" data-status="'+k.status+'">'+(k.status==='active'?'SUSPEND':'UNSUSPEND')+'</button>' +
-        '<button class="btn red sm" data-act="del" data-id="'+k.id+'">DELETE</button>' +
+        '<button class="btn green sm" data-act="toggle" data-id="'+k.id+'" data-status="'+k.status+'">'+(k.status==='active'?'SUSP':'UNSUSP')+'</button>' +
+        '<button class="btn red sm" data-act="del" data-id="'+k.id+'">DEL</button>' +
       '</div></td></tr>';
   }).join('');
 }
+
 $('#keysBody').addEventListener('click', async (e) => {
   const btn = e.target.closest('button[data-act]'); if(!btn) return;
   const act = btn.dataset.act;
@@ -1921,309 +2275,371 @@ $('#keysBody').addEventListener('click', async (e) => {
   if(act === 'edit'){
     const d = await jget('/admin/api/keys');
     const k = d.keys.find(x => String(x.id) === btn.dataset.id);
-    if(k) openKeyModal(k);
-    return;
+    if(k) openKeyModal(k); return;
   }
   if(act === 'reset'){
-    if(!confirm('Reset request counter?')) return;
+    if(!confirm('Reset counter?')) return;
     const r = await jsend('/admin/api/keys/'+btn.dataset.id+'/reset', 'POST', {}, btn);
-    toast(r && r.ok ? 'Counter reset' : 'Failed', r && r.ok ? 'ok' : 'err');
-    loadKeys(); return;
+    toast(r && r.ok ? 'Reset' : 'Failed', r && r.ok ? 'ok' : 'err'); loadKeys(); return;
   }
   if(act === 'toggle'){
     const newStatus = btn.dataset.status === 'active' ? 'suspended' : 'active';
     const r = await jsend('/admin/api/keys/'+btn.dataset.id, 'PATCH', {status:newStatus}, btn);
-    toast(r && r.ok ? 'Status updated' : 'Failed', r && r.ok ? 'ok' : 'err');
-    loadKeys(); return;
+    toast(r && r.ok ? 'Updated' : 'Failed', r && r.ok ? 'ok' : 'err'); loadKeys(); return;
   }
   if(act === 'del'){
-    if(!confirm('Delete this key permanently?')) return;
+    if(!confirm('Delete key permanently?')) return;
     const r = await jsend('/admin/api/keys/'+btn.dataset.id, 'DELETE', {}, btn);
-    toast(r && r.ok ? 'Key deleted' : 'Failed', r && r.ok ? 'ok' : 'err');
-    loadKeys(); return;
+    toast(r && r.ok ? 'Deleted' : 'Failed', r && r.ok ? 'ok' : 'err'); loadKeys(); return;
   }
 });
 
-async function openKeyModal(k){
-  EDIT_ID = k ? k.id : null;
-  $('#modalTitle').textContent = k ? 'EDIT API KEY' : 'GENERATE API KEY';
-  $('#saveKeyBtn').textContent = k ? 'SAVE CHANGES' : 'GENERATE KEY';
-  $('#kKey').value = k ? k.key : '';
-  $('#kKey').disabled = !!k;
-  $('#kName').value = k ? (k.name || '') : '';
-  $('#kByName').value = k ? (k.by_name || '') : '';
-  $('#kLimit').value = k ? (k.req_limit || 0) : 0;
-  $('#kPrice').value = k ? (k.price || 0) : 0;
-  $('#kNote').value = k ? (k.note || '') : '';
-  if(k && k.expires_ms) setExpiryAt(k.expires_ms); else setExpiry(86400000);
-  await renderToolGrid(k ? (k.tools || 'all').split(',') : ['all']);
-  $('#keyModal').classList.add('show');
-  document.body.style.overflow = 'hidden';
-}
-function closeModal(id){ $('#'+id).classList.remove('show'); document.body.style.overflow = ''; }
-function setExpiryAt(ms){
-  const d = new Date(ms);
+let EDIT_ID = null;
+function setExpiry(offsetMs){
+  const d = new Date(Date.now() + offsetMs);
   const p = n => String(n).padStart(2,'0');
   $('#kExpiry').value = d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes());
 }
-function setExpiry(offsetMs){ setExpiryAt(Date.now() + offsetMs); }
+function localDateTimeToMs(s){
+  if(!s) return NaN;
+  const [dp, tp] = s.split('T'); if(!dp || !tp) return NaN;
+  const [y, mo, d] = dp.split('-').map(Number);
+  const bits = tp.split(':').map(Number);
+  return new Date(y, mo-1, d, bits[0]||0, bits[1]||0, 0, 0).getTime();
+}
 function randomKey(){
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let out = 'FT-';
   for(let i=0;i<16;i++) out += chars[Math.floor(Math.random()*chars.length)];
   $('#kKey').value = out;
 }
-async function renderToolGrid(selected){
-  if(!TOOLS.length){
-    const d = await jget('/admin/api/tools');
-    TOOLS = (d && d.tools) ? d.tools : [];
-  }
-  const sel = selected.map(s=>s.trim()).filter(Boolean);
+async function openKeyModal(k){
+  EDIT_ID = k ? k.id : null;
+  $('#modalTitle').textContent = k ? 'EDIT KEY' : 'GENERATE KEY';
+  $('#kKey').value = k ? k.key : '';
+  $('#kKey').disabled = !!k;
+  $('#kName').value = k ? (k.name||'') : '';
+  $('#kByName').value = k ? (k.by_name||'') : '';
+  $('#kLimit').value = k ? (k.req_limit||0) : 0;
+  $('#kPrice').value = k ? (k.price||0) : 0;
+  $('#kNote').value = k ? (k.note||'') : '';
+  if(k && k.expires_ms){ const d = new Date(k.expires_ms); const p=n=>String(n).padStart(2,'0');
+    $('#kExpiry').value = d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes());
+  } else setExpiry(86400000);
+  const td = await jget('/admin/api/tools');
+  const allTools = td.tools || [];
+  const sel = k ? (k.tools||'all').split(',') : ['all'];
   const all = sel.includes('all');
-  $('#toolGrid').innerHTML = TOOLS.map(t =>
-    '<label class="tool-item"><input type="checkbox" class="toolChk" value="'+esc(t.id)+'"'+
-    ((all || sel.includes(t.id)) ? ' checked' : '')+'> '+esc(t.label)+'</label>'
+  $('#toolGrid').innerHTML = allTools.map(t =>
+    '<label class="tool-item"><input type="checkbox" class="toolChk" value="'+esc(t.id)+'"'+((all||sel.includes(t.id))?' checked':'')+'> '+esc(t.label)+'</label>'
   ).join('');
-  updateSelAllBtn();
+  $('#keyModal').classList.add('show'); document.body.style.overflow = 'hidden';
 }
-function toggleAllTools(){
-  const boxes = $$('.toolChk');
-  const allChecked = boxes.every(b => b.checked);
-  boxes.forEach(b => b.checked = !allChecked);
-  updateSelAllBtn();
-}
-function updateSelAllBtn(){
-  const boxes = $$('.toolChk');
-  const allChecked = boxes.length && boxes.every(b => b.checked);
-  $('#selAllBtn').textContent = allChecked ? 'UNSELECT ALL' : 'SELECT ALL';
-}
-document.addEventListener('change', e => {
-  if(e.target.classList && e.target.classList.contains('toolChk')) updateSelAllBtn();
-});
 async function saveKey(){
   const tools = $$('.toolChk').filter(b => b.checked).map(b => b.value);
-  if(!tools.length){ toast('Select at least one tool', 'err'); return; }
+  if(!tools.length) return toast('Select at least one tool', 'err');
   const expVal = $('#kExpiry').value;
-  if(!expVal){ toast('Expiry required', 'err'); return; }
+  if(!expVal) return toast('Expiry required', 'err');
   const expires_ms = localDateTimeToMs(expVal);
-  if(!expires_ms || isNaN(expires_ms)){
-    toast('Invalid expiry time', 'err'); return;
-  }
-  if(expires_ms <= Date.now()){
-    toast('Expiry must be in the future', 'err'); return;
-  }
-  const payload = {
-    name: $('#kName').value.trim(),
-    by_name: $('#kByName').value.trim(),
-    tools: tools,
-    expires_ms: expires_ms,
-    req_limit: parseInt($('#kLimit').value || '0', 10) || 0,
-    price: parseFloat($('#kPrice').value || '0') || 0,
-    note: $('#kNote').value.trim()
-  };
+  if(isNaN(expires_ms) || expires_ms <= Date.now()) return toast('Expiry must be future', 'err');
+  const payload = { name: $('#kName').value.trim(), by_name: $('#kByName').value.trim(),
+    tools: tools, expires_ms: expires_ms, req_limit: parseInt($('#kLimit').value||'0')||0,
+    price: parseFloat($('#kPrice').value||'0')||0, note: $('#kNote').value.trim() };
   const btn = $('#saveKeyBtn');
   let r;
-  if(EDIT_ID) r = await jsend('/admin/api/keys/' + EDIT_ID, 'PATCH', payload, btn);
+  if(EDIT_ID) r = await jsend('/admin/api/keys/'+EDIT_ID, 'PATCH', payload, btn);
   else { payload.key = $('#kKey').value.trim(); r = await jsend('/admin/api/keys', 'POST', payload, btn); }
-  if(r && r.ok){
-    const min = Math.round((expires_ms - Date.now())/60000);
-    toast((EDIT_ID ? 'Updated' : 'Generated') + ' · expires in ' + (min < 60 ? min+'m' : Math.round(min/60)+'h'), 'ok');
-    closeModal('keyModal'); EDIT_ID = null;
-    showView('keys'); loadKeys(); loadOverview();
-  } else toast((r && r.error) || 'Failed', 'err');
+  if(r && r.ok){ toast(EDIT_ID?'Updated':'Generated'); closeModal('keyModal'); loadKeys(); }
+  else toast(r && r.error || 'Failed', 'err');
 }
 
+/* ========== PRODUCTS ========== */
+let PEDIT_ID = null;
+async function loadProducts(){
+  const d = await jget('/admin/api/products');
+  if(!d || !d.ok) return;
+  const tb = $('#productsBody');
+  if(!d.products.length){ tb.innerHTML = '<tr><td colspan="10" class="empty">No products yet</td></tr>'; return; }
+  tb.innerHTML = d.products.map(p => '<tr>' +
+    '<td>'+p.id+'</td><td><b>'+esc(p.name)+'</b></td>' +
+    '<td style="font-size:10.5px;max-width:160px">'+esc(p.endpoints||'all')+'</td>' +
+    '<td>₹'+(p.price_1d||0)+'</td><td>₹'+(p.price_1w||0)+'</td><td>₹'+(p.price_1m||0)+'</td>' +
+    '<td>₹'+(p.price_3m||0)+'</td><td>₹'+(p.price_lt||0)+'</td>' +
+    '<td>'+(p.status==='active'?'<span class="badge b-active">ACTIVE</span>':'<span class="badge b-susp">'+esc(p.status)+'</span>')+'</td>' +
+    '<td><div class="acts">' +
+      '<button class="btn ghost sm" data-act="edit" data-id="'+p.id+'">EDIT</button>' +
+      '<button class="btn amber sm" data-act="toggle" data-id="'+p.id+'">TOGGLE</button>' +
+      '<button class="btn red sm" data-act="del" data-id="'+p.id+'">DEL</button>' +
+    '</div></td></tr>').join('');
+}
+$('#productsBody').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]'); if(!btn) return;
+  if(btn.dataset.act === 'edit'){
+    const d = await jget('/admin/api/products');
+    const p = d.products.find(x => String(x.id) === btn.dataset.id);
+    if(p) openProductModal(p); return;
+  }
+  if(btn.dataset.act === 'toggle'){
+    const d = await jget('/admin/api/products');
+    const p = d.products.find(x => String(x.id) === btn.dataset.id);
+    if(!p) return;
+    const newStatus = p.status === 'active' ? 'inactive' : 'active';
+    const r = await jsend('/admin/api/products/'+p.id, 'PATCH', {status:newStatus}, btn);
+    toast(r&&r.ok?'Updated':'Failed', r&&r.ok?'ok':'err'); loadProducts(); return;
+  }
+  if(btn.dataset.act === 'del'){
+    if(!confirm('Delete product?')) return;
+    const r = await jsend('/admin/api/products/'+btn.dataset.id, 'DELETE', {}, btn);
+    toast(r&&r.ok?'Deleted':'Failed', r&&r.ok?'ok':'err'); loadProducts(); return;
+  }
+});
+function openProductModal(p){
+  PEDIT_ID = p ? p.id : null;
+  $('#pModalTitle').textContent = p ? 'EDIT PRODUCT' : 'ADD PRODUCT';
+  $('#pName').value = p ? p.name : '';
+  $('#pDesc').value = p ? (p.description||'') : '';
+  $('#pEndpoints').value = p ? (p.endpoints||'') : '';
+  $('#p1d').value = p ? (p.price_1d||0) : 0;
+  $('#p1w').value = p ? (p.price_1w||0) : 0;
+  $('#p1m').value = p ? (p.price_1m||0) : 0;
+  $('#p3m').value = p ? (p.price_3m||0) : 0;
+  $('#pLt').value = p ? (p.price_lt||0) : 0;
+  $('#productModal').classList.add('show'); document.body.style.overflow = 'hidden';
+}
+async function saveProduct(){
+  const payload = {
+    name: $('#pName').value.trim(), description: $('#pDesc').value.trim(),
+    endpoints: $('#pEndpoints').value.trim() || 'all',
+    price_1d: parseFloat($('#p1d').value)||0, price_1w: parseFloat($('#p1w').value)||0,
+    price_1m: parseFloat($('#p1m').value)||0, price_3m: parseFloat($('#p3m').value)||0,
+    price_lt: parseFloat($('#pLt').value)||0
+  };
+  if(!payload.name) return toast('Name required', 'err');
+  const btn = $('#saveProductBtn');
+  let r;
+  if(PEDIT_ID) r = await jsend('/admin/api/products/'+PEDIT_ID, 'PATCH', payload, btn);
+  else r = await jsend('/admin/api/products', 'POST', payload, btn);
+  if(r && r.ok){ toast('Saved'); closeModal('productModal'); loadProducts(); }
+  else toast(r && r.error || 'Failed', 'err');
+}
+
+/* ========== USERS ========== */
+async function loadUsers(){
+  const q = $('#userSearch').value.trim();
+  const d = await jget('/admin/api/users?q=' + encodeURIComponent(q));
+  if(!d || !d.ok) return;
+  const tb = $('#usersBody');
+  if(!d.users.length){ tb.innerHTML = '<tr><td colspan="7" class="empty">No users yet</td></tr>'; return; }
+  tb.innerHTML = d.users.map(u => '<tr>' +
+    '<td><span class="mono">'+u.tg_id+'</span></td>' +
+    '<td>'+(u.username ? '@'+esc(u.username) : '<span style="color:#7b93b5">N/A</span>')+'</td>' +
+    '<td>'+esc(u.first_name||'')+'</td>' +
+    '<td><b style="color:var(--green)">₹'+(u.wallet||0).toFixed(2)+'</b></td>' +
+    '<td>'+(u.reseller_status==='approved'?'<span class="badge b-active">APPROVED</span>':
+      u.reseller_status==='pending'?'<span class="badge b-pending">PENDING</span>':
+      u.reseller_status==='rejected'?'<span class="badge b-exp">REJECTED</span>':'<span style="color:#7b93b5">—</span>')+'</td>' +
+    '<td style="font-size:11px">'+(u.created_at||'').slice(0,10)+'</td>' +
+    '<td><div class="acts">' +
+      '<button class="btn green sm" data-act="addfund" data-id="'+u.tg_id+'">+₹</button>' +
+      '<button class="btn amber sm" data-act="deduct" data-id="'+u.tg_id+'">-₹</button>' +
+    '</div></td></tr>').join('');
+}
+$('#usersBody').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-act]'); if(!btn) return;
+  $('#fTgId').value = btn.dataset.id;
+  $('#fAction').value = btn.dataset.act === 'addfund' ? 'add' : 'deduct';
+  $('#fAmount').value = '';
+  $('#fundModal').classList.add('show'); document.body.style.overflow = 'hidden';
+});
+async function submitFund(btn){
+  const payload = { tg_id: parseInt($('#fTgId').value), amount: parseFloat($('#fAmount').value),
+    action: $('#fAction').value };
+  if(!payload.tg_id || !payload.amount) return toast('Fill all fields', 'err');
+  const r = await jsend('/admin/api/users/fund', 'POST', payload, btn);
+  if(r && r.ok){ toast('Updated · new balance: ₹'+r.wallet); closeModal('fundModal'); loadUsers(); }
+  else toast(r && r.error || 'Failed', 'err');
+}
+
+/* ========== ORDERS ========== */
+async function loadOrders(){
+  const q = $('#orderSearch').value.trim();
+  const d = await jget('/admin/api/orders?q=' + encodeURIComponent(q));
+  if(!d || !d.ok) return;
+  const tb = $('#ordersBody');
+  if(!d.orders.length){ tb.innerHTML = '<tr><td colspan="8" class="empty">No orders yet</td></tr>'; return; }
+  tb.innerHTML = d.orders.map(o => {
+    const exp = o.expires_at ? new Date(o.expires_at).toLocaleDateString() : 'Lifetime';
+    return '<tr>' +
+      '<td>#'+o.id+'</td>' +
+      '<td>'+(o.username ? '@'+esc(o.username) : o.tg_id)+'</td>' +
+      '<td><b>'+esc(o.product_name)+'</b></td>' +
+      '<td>'+esc(o.plan)+'</td>' +
+      '<td><b>₹'+(o.amount||0).toFixed(2)+'</b></td>' +
+      '<td><span class="mono" style="font-size:10px">'+esc(o.api_key)+'</span></td>' +
+      '<td style="font-size:11px">'+exp+'</td>' +
+      '<td style="font-size:11px">'+(o.created_at||'').slice(0,16).replace('T',' ')+'</td>' +
+    '</tr>';
+  }).join('');
+}
+
+/* ========== RESELLERS ========== */
+async function loadResellers(){
+  const d = await jget('/admin/api/resellers');
+  if(!d || !d.ok) return;
+  const tb = $('#resellersBody');
+  if(!d.resellers.length){ tb.innerHTML = '<tr><td colspan="6" class="empty">No resellers yet</td></tr>'; return; }
+  tb.innerHTML = d.resellers.map(u => {
+    const badge = u.reseller_status === 'approved' ? '<span class="badge b-active">APPROVED</span>' :
+      u.reseller_status === 'pending' ? '<span class="badge b-pending">PENDING</span>' :
+      '<span class="badge b-exp">REJECTED</span>';
+    const actions = u.reseller_status === 'pending' ?
+      '<div class="acts"><button class="btn green sm" data-act="approve" data-id="'+u.tg_id+'">APPROVE</button>' +
+      '<button class="btn red sm" data-act="reject" data-id="'+u.tg_id+'">REJECT</button></div>' :
+      '<span style="color:#7b93b5">—</span>';
+    return '<tr>' +
+      '<td><span class="mono">'+u.tg_id+'</span></td>' +
+      '<td>'+(u.username ? '@'+esc(u.username) : 'N/A')+'</td>' +
+      '<td><b>₹'+(u.wallet||0).toFixed(2)+'</b></td>' +
+      '<td>'+badge+'</td>' +
+      '<td style="font-size:11px">'+(u.created_at||'').slice(0,10)+'</td>' +
+      '<td>'+actions+'</td>' +
+    '</tr>';
+  }).join('');
+}
+$('#resellersBody').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]'); if(!btn) return;
+  const r = await jsend('/admin/api/resellers/'+btn.dataset.id+'/'+btn.dataset.act, 'POST', {}, btn);
+  toast(r&&r.ok?'Done':'Failed', r&&r.ok?'ok':'err');
+  loadResellers();
+});
+
+/* ========== TUTORIALS ========== */
+async function loadTutorials(){
+  const d = await jget('/admin/api/tutorials');
+  if(!d || !d.ok) return;
+  const tb = $('#tutorialsBody');
+  if(!d.tutorials.length){ tb.innerHTML = '<div class="empty">No tutorial videos uploaded yet. Send a video via Telegram bot from admin chat.</div>'; return; }
+  tb.innerHTML = d.tutorials.map(t => '<div class="card" style="margin-bottom:10px">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center">' +
+      '<div><b>'+esc(t.title)+'</b><br><span style="font-size:11px;color:var(--mut)">'+(t.created_at||'').slice(0,16).replace('T',' ')+'</span></div>' +
+      '<button class="btn red sm" data-act="del" data-id="'+t.id+'">DELETE</button>' +
+    '</div></div>').join('');
+}
+$('#tutorialsBody').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]'); if(!btn) return;
+  if(btn.dataset.act === 'del'){
+    if(!confirm('Delete tutorial?')) return;
+    const r = await jsend('/admin/api/tutorials/'+btn.dataset.id, 'DELETE', {}, btn);
+    toast(r&&r.ok?'Deleted':'Failed', r&&r.ok?'ok':'err'); loadTutorials();
+  }
+});
+
+/* ========== LOGS ========== */
 async function loadLogs(){
   const q = $('#logSearch').value.trim();
-  const d = await jget('/admin/api/logs?limit=300&q=' + encodeURIComponent(q));
+  const d = await jget('/admin/api/logs?q=' + encodeURIComponent(q));
   if(!d || !d.ok) return;
   const tb = $('#logsBody');
-  if(!d.logs.length){ tb.innerHTML = '<tr><td colspan="7" class="empty">No logs yet.</td></tr>'; return; }
-  tb.innerHTML = d.logs.map(l =>
-    '<tr>' +
-      '<td style="font-size:10.6px;white-space:nowrap">'+esc((l.ts||'').replace('T',' ').replace('+00:00',''))+'</td>' +
-      '<td><span class="mono">'+esc(l.key)+'</span></td>' +
-      '<td>'+esc(l.name)+'</td>' +
-      '<td>'+esc(l.tool)+'</td>' +
-      '<td style="font-size:10.6px;max-width:230px;word-break:break-all">'+esc(l.query)+'</td>' +
-      '<td style="font-size:10.4px">'+esc(l.ip)+'</td>' +
-      '<td><span class="badge '+(l.status==='OK'?'b-active':'b-exp')+'">'+esc(l.status)+'</span></td></tr>'
-  ).join('');
+  if(!d.logs.length){ tb.innerHTML = '<tr><td colspan="6" class="empty">No logs yet</td></tr>'; return; }
+  tb.innerHTML = d.logs.map(l => '<tr>' +
+    '<td style="font-size:11px">'+(l.ts||'').slice(0,16).replace('T',' ')+'</td>' +
+    '<td style="font-size:10px"><span class="mono">'+esc((l.key||'').slice(0,20))+'</span></td>' +
+    '<td>'+esc(l.tool)+'</td>' +
+    '<td style="font-size:10.5px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(l.query)+'</td>' +
+    '<td style="font-size:10px">'+esc((l.ip||'').slice(0,20))+'</td>' +
+    '<td>'+(l.status==='OK'?'<span class="badge b-active">OK</span>':'<span class="badge b-exp">'+esc(l.status)+'</span>')+'</td>' +
+  '</tr>').join('');
 }
 
-async function loadRevenue(){
-  const rng = $('#revRange').value;
-  const d = await jget('/admin/api/stats?range=' + rng);
-  if(!d || !d.ok) return;
-  animateCount($('#r-range'), d.revenue_range, '₹');
-  animateCount($('#r-total'), d.revenue_total, '₹');
-  animateCount($('#r-count'), d.total_keys);
-  drawChart('#revChart2', d.series);
-}
-
+/* ========== DOCS ========== */
 async function renderDocs(){
-  if(!TOOLS.length){
-    const d = await jget('/admin/api/tools');
-    TOOLS = (d && d.tools) ? d.tools : [];
-  }
-  const base = location.origin + '/api';
-  $('#baseUrl').textContent = base;
-  $('#docsList').innerHTML = TOOLS.map(t => {
-    const qs = ['key=YOUR_KEY'].concat(t.params.map(p => p + '=VALUE')).join('&');
-    const fullUrl = base + '/' + t.id + '?' + qs;
-    return '<div class="doc-item">' +
-      '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">' +
-        '<div class="u" style="flex:1;min-width:200px">GET ' + esc(fullUrl) + '</div>' +
-        '<button class="copy-inline" data-copy="' + esc(fullUrl) + '">📋 COPY</button>' +
-      '</div>' +
-      '<div class="d">' + esc(t.label) + ' · params: ' + esc(t.params.join(', ')) + '</div></div>';
-  }).join('');
-  document.querySelectorAll('.copy-inline').forEach(btn => {
-    btn.onclick = async () => {
-      await copyText(btn.dataset.copy);
-      const orig = btn.textContent;
-      btn.textContent = '✅ COPIED';
-      btn.classList.add('copied');
-      setTimeout(()=>{ btn.textContent = orig; btn.classList.remove('copied'); }, 1500);
-    };
-  });
-}
-
-async function loadMembers(){
-  const q = ($('#memberSearch')?.value || '').trim();
-  const d = await jget('/admin/api/members?q=' + encodeURIComponent(q));
+  $('#baseUrl').textContent = location.origin + '/api';
+  const d = await jget('/admin/api/tools');
   if(!d || !d.ok) return;
-  const tb = $('#membersBody'); if(!tb) return;
-  if(!d.members.length){
-    tb.innerHTML = '<tr><td colspan="8" class="empty">No members yet. Use Telegram bot /generate_key.</td></tr>';
-    return;
-  }
-  tb.innerHTML = d.members.map(m => {
-    const exp = m.expires_at ? new Date(m.expires_at).toLocaleString() : 'never';
-    return '<tr>' +
-      '<td><span class="mono">'+esc(m.username)+'</span></td>' +
-      '<td>'+esc(m.name || '—')+'</td>' +
-      '<td><span class="badge '+(m.status==='active'?'b-active':'b-susp')+'">'+esc((m.status||'').toUpperCase())+'</span></td>' +
-      '<td style="font-size:10.6px">'+esc((m.created_at||'').replace('T',' ').replace('+00:00',''))+'</td>' +
-      '<td style="font-size:10.6px">'+esc(exp)+'</td>' +
-      '<td style="font-size:10.6px">'+esc(m.last_login ? m.last_login.replace('T',' ').replace('+00:00','') : 'never')+'</td>' +
-      '<td style="font-size:10.6px">'+esc(m.created_by)+'</td>' +
-      '<td><button class="btn red sm" data-act="del-member" data-id="'+m.id+'">DELETE</button></td></tr>';
-  }).join('');
-  tb.querySelectorAll('button[data-act="del-member"]').forEach(btn => {
-    btn.onclick = async () => {
-      if(!confirm('Delete this member?')) return;
-      const r = await jsend('/admin/api/members/'+btn.dataset.id, 'DELETE', {}, btn);
-      toast(r && r.ok ? 'Deleted' : 'Failed', r && r.ok ? 'ok' : 'err');
-      loadMembers();
-    };
-  });
+  $('#docsList').innerHTML = d.tools.map(t => '<div class="doc-item" style="padding:14px;border-radius:12px;background:rgba(2,8,16,.6);border:1px solid rgba(0,229,255,.1);margin-bottom:10px">' +
+    '<div style="font-size:13px;font-weight:700">'+esc(t.label)+'</div>' +
+    '<div class="mono" style="margin-top:6px;color:#8ce8ff">/api/'+esc(t.id)+'?key=YOUR_KEY&'+t.params.map(p=>p+'=...').join('&')+'</div>' +
+  '</div>').join('');
 }
+function copyBaseUrl(){ copyText(location.origin + '/api'); }
 
-function openTgModal(){
-  $('#tgModal').classList.add('show');
-  document.body.style.overflow = 'hidden';
-  loadTgConfig();
-}
-async function loadTgConfig(){
+/* ========== SETTINGS ========== */
+async function loadSettings(){
   const d = await jget('/admin/api/telegram/config');
   if(!d || !d.ok) return;
-  if(d.token){ $('#tgTokenInput').value = d.token; $('#wiz1').classList.add('done'); $('#tgTokenStatus').innerHTML = '✅ Token saved'; }
-  if(d.chat_id){ $('#tgChatInput').value = d.chat_id; $('#wiz2').classList.add('done'); $('#tgChatStatus').innerHTML = '✅ Chat ID saved'; }
-  if(d.public_url){ $('#tgPublicInput').value = d.public_url; $('#wiz3').classList.add('done'); $('#tgPublicStatus').innerHTML = '✅ URL saved'; }
-  refreshTgStatus();
+  $('#tgToken').value = d.token || '';
+  $('#tgChat').value = d.chat_id || '';
+  $('#tgChannel').value = d.channel_id || '';
+  $('#supportUser').value = d.support_username || '';
+  $('#resellerPrice').value = d.reseller_price || 149;
+  $('#publicUrl').value = d.public_url || '';
+  $('#rpKeyId').value = d.razorpay_key_id || '';
+  $('#rpKeySecret').value = '';
+  $('#rpKeySecret').placeholder = d.razorpay_key_secret_set ? '●●●●● (saved)' : 'Your secret key';
+  $('#maintToggle').checked = !!d.maintenance;
+  $('#botStatus').textContent = d.bot_running ? '✅ Polling active' : '⏸ Not running';
+  $('#tgTokenStatus').textContent = d.token ? ('✅ Token set (' + d.token.slice(-8) + ')' ) : 'Not configured';
 }
-async function refreshTgStatus(){
+async function saveTgToken(btn){
+  const r = await jsend('/admin/api/telegram/save-token', 'POST', {token: $('#tgToken').value.trim()}, btn);
+  if(r && r.ok){ toast('Bot connected as @' + r.bot_username); loadSettings(); }
+  else toast(r && r.error || 'Failed', 'err');
+}
+async function saveTgChat(btn){
+  const r = await jsend('/admin/api/telegram/save-chat', 'POST', {chat_id: $('#tgChat').value.trim()}, btn);
+  toast(r&&r.ok?'Saved':'Failed', r&&r.ok?'ok':'err');
+}
+async function saveTgChannel(btn){
+  const r = await jsend('/admin/api/telegram/save-channel', 'POST', {channel_id: $('#tgChannel').value.trim()}, btn);
+  toast(r&&r.ok?'Saved':'Failed', r&&r.ok?'ok':'err');
+}
+async function saveSupport(btn){
+  const r = await jsend('/admin/api/telegram/save-support', 'POST', {support_username: $('#supportUser').value.trim()}, btn);
+  toast(r&&r.ok?'Saved':'Failed', r&&r.ok?'ok':'err');
+}
+async function saveResellerPrice(btn){
+  const r = await jsend('/admin/api/telegram/save-reseller-price', 'POST', {price: parseFloat($('#resellerPrice').value)||149}, btn);
+  toast(r&&r.ok?'Saved':'Failed', r&&r.ok?'ok':'err');
+}
+async function savePublicUrl(btn){
+  const r = await jsend('/admin/api/settings/public-url', 'POST', {url: $('#publicUrl').value.trim()}, btn);
+  toast(r&&r.ok?'Saved':'Failed', r&&r.ok?'ok':'err');
+}
+async function saveRazorpay(btn){
+  const r = await jsend('/admin/api/telegram/save-razorpay', 'POST', {
+    key_id: $('#rpKeyId').value.trim(), key_secret: $('#rpKeySecret').value.trim()
+  }, btn);
+  if(r && r.ok){ toast('Razorpay keys saved'); $('#rpKeySecret').value = ''; loadSettings(); }
+  else toast(r && r.error || 'Failed', 'err');
+}
+async function toggleMaintenance(){
+  const enabled = $('#maintToggle').checked;
+  const r = await jsend('/admin/api/telegram/maintenance', 'POST', {enabled: enabled});
+  toast(r&&r.ok ? (enabled?'Maintenance ON':'Maintenance OFF') : 'Failed', r&&r.ok?'ok':'err');
+}
+async function installBot(btn){
+  const r = await jsend('/admin/api/telegram/install', 'POST', {}, btn);
+  if(r && r.ok){ toast('Bot started 24/7 ✅'); loadSettings(); }
+  else toast(r && r.error || 'Failed', 'err');
+}
+async function testBot(btn){
+  const r = await jsend('/admin/api/telegram/test', 'POST', {}, btn);
+  toast(r&&r.ok?'Test sent ✅':'Test failed', r&&r.ok?'ok':'err');
+}
+async function showTgStatus(){
   const d = await jget('/admin/api/telegram/status');
   if(d && d.ok && d.configured){
-    const info = (d.info && d.info.result) || {};
-    if(info.url){
-      $('#wiz4').classList.add('done');
-      $('#tgInstallStatus').innerHTML = '✅ Webhook active · polling may be used instead';
-    } else {
-      $('#wiz4').classList.add('done');
-      $('#tgInstallStatus').innerHTML = '✅ Polling mode (24/7) — no webhook needed';
-    }
+    $('#botStatus').textContent = 'Polling: ' + (d.running?'✅ active':'⏸ stopped') + ' · ' + JSON.stringify(d.info.result||{}).slice(0,120);
   }
-}
-async function saveTgToken(){
-  const token = $('#tgTokenInput').value.trim();
-  if(!token){ toast('Paste token','err'); return; }
-  const r = await jsend('/admin/api/telegram/save-token', 'POST', {token});
-  if(r && r.ok){
-    $('#wiz1').classList.add('done');
-    $('#tgTokenStatus').innerHTML = '✅ Verified · @'+esc(r.bot_username);
-    toast('Token saved','ok');
-  } else {
-    $('#tgTokenStatus').innerHTML = '❌ '+esc((r && r.error) || 'Failed');
-    toast('Token failed','err');
-  }
-}
-async function saveTgChat(){
-  const chat_id = $('#tgChatInput').value.trim();
-  if(!chat_id){ toast('Paste chat ID','err'); return; }
-  const r = await jsend('/admin/api/telegram/save-chat', 'POST', {chat_id});
-  if(r && r.ok){ $('#wiz2').classList.add('done'); $('#tgChatStatus').innerHTML = '✅ Chat ID saved'; toast('Saved','ok'); }
-  else toast((r && r.error) || 'Failed','err');
-}
-async function saveTgPublic(){
-  const url = $('#tgPublicInput').value.trim();
-  if(!url){ toast('Paste URL','err'); return; }
-  const r = await jsend('/admin/api/telegram/save-public', 'POST', {url});
-  if(r && r.ok){ $('#wiz3').classList.add('done'); $('#tgPublicStatus').innerHTML = '✅ URL saved'; toast('Saved','ok'); }
-  else toast((r && r.error) || 'Failed','err');
-}
-function autofillPublic(){ $('#tgPublicInput').value = location.origin; }
-async function installBot(){
-  $('#tgInstallStatus').textContent = '⏳ Starting polling bot...';
-  const r = await jsend('/admin/api/telegram/install', 'POST', {});
-  if(r && r.ok){
-    $('#wiz4').classList.add('done');
-    $('#tgInstallStatus').innerHTML = '✅ <b>Bot started in polling mode (24/7)!</b>' + (r.test_sent ? '<br>✅ Test sent.' : '') + '<br>Send <code>/generate_key vernex@16vx john 1d</code>';
-    toast('Bot started 24/7','ok');
-  } else {
-    $('#tgInstallStatus').innerHTML = '❌ ' + esc((r && r.error) || 'Failed');
-    toast('Failed','err');
-  }
-}
-async function testBot(){
-  const r = await jsend('/admin/api/telegram/test', 'POST', {});
-  if(r && r.ok) toast('Test sent ✅','ok');
-  else toast((r && r.error) || 'Failed','err');
 }
 
-(async function init(){
-  const me = await jget('/admin/api/me');
-  if(me && me.ok){
-    ME = me;
-    if(me.role === 'admin') document.querySelectorAll('.admin-only').forEach(el => el.style.display = '');
-  }
-  const d = await jget('/admin/api/tools');
-  TOOLS = (d && d.tools) ? d.tools : [];
-  loadOverview();
-  loadKeys();
-  startAutoRefresh();
-})();
+// Initial load
+loadOverview();
 </script>
-</body>
-</html>"""
+</body></html>"""
 
-# ----------------------------- BOOT ------------------------------
-init_db()
-
-if not get_setting("tg_bot_token"):
-    set_setting("tg_bot_token", HARDCODED_BOT_TOKEN)
-
-start_bot_thread()
-
+# ----------------------------- START ----------------------------
 if __name__ == "__main__":
-    print("=" * 70)
-    print("  SHAYAN_EXPLORER · OSINT API CONTROL CENTER v6")
-    print(f"  DB      : {DB_PATH}")
-    print("  URL     : http://127.0.0.1:5000")
-    print(f"  Admin   : {ADMIN_USER} / {ADMIN_PASS}")
-    print(f"  Contact : @{TELEGRAM_CONTACT}")
-    print(f"  Bot     : {'polling 24/7 ON' if get_bot_token() else 'NO TOKEN'}")
-    print(f"  Upstream: {UPSTREAM_BASE}")
-    print(f"  Tools   : {len(TOOLS)} endpoints")
-    print("=" * 70)
+    # Auto-start bot poller if token is configured
+    if get_bot_token():
+        start_bot_thread()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
