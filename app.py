@@ -1,7 +1,7 @@
 # ============================================================
-#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v8)
-#  Payment Links + QR image · Full Telegram Admin Panel
-#  Per-API Maintenance · Full Endpoint Display
+#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v9)
+#  Fixed Razorpay QR · Custom Key/By Name on Purchase
+#  2-Column API Shop · Full Endpoint URLs · Copy Buttons
 # ============================================================
 
 import os, sqlite3, secrets, requests, threading, time, re, base64, json
@@ -181,13 +181,13 @@ def get_support_username(): return get_setting("support_username", TELEGRAM_CONT
 def get_razorpay_id(): return get_setting("razorpay_key_id", "")
 def get_razorpay_secret(): return get_setting("razorpay_key_secret", "")
 def is_maintenance(): return get_setting("maintenance_mode", "0") == "1"
-def is_admin_user(tg_id): 
+def is_admin_user(tg_id):
     a = get_bot_chat().strip()
     return bool(a) and str(tg_id) == a
 
 # ----------------------------- DB INIT ----------------------------
 def seed_products():
-    """Auto-seed all TOOLS as products on first run."""
+    """Auto-seed all TOOLS as products if missing."""
     for t in TOOLS:
         existing = db_one("SELECT id FROM api_products WHERE endpoints = ?", (t["id"],))
         if not existing:
@@ -254,13 +254,11 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_users_tg ON users(tg_id);
         CREATE INDEX IF NOT EXISTS idx_orders_tg ON orders(tg_id);
         """)
-        # Add maintenance column if missing
         try: c.execute("ALTER TABLE api_products ADD COLUMN maintenance INTEGER DEFAULT 0")
         except sqlite3.OperationalError: pass
         c.commit()
     finally:
         c.close()
-    # Seed products
     try: seed_products()
     except Exception as e: print(f"[seed] {e}")
 
@@ -338,27 +336,33 @@ def log_request(key, name, tool, query, status):
               status, iso(now_utc())))
 
 # ============================================================
-#              RAZORPAY · PAYMENT LINK + QR
+#              RAZORPAY · FIXED (No recurring digits error)
 # ============================================================
 def _rp_auth():
     return base64.b64encode(f"{get_razorpay_id()}:{get_razorpay_secret()}".encode()).decode()
+
+def _safe_contact():
+    """Generate a valid 10-digit Indian mobile number without repeated digits."""
+    import random
+    while True:
+        num = random.choice("6789") + "".join(str(random.randint(0, 9)) for _ in range(9))
+        if not re.search(r"(\d)\1\1", num):
+            return num
 
 def razorpay_create_payment_link(amount_inr, description, tg_id):
     if not get_razorpay_id() or not get_razorpay_secret():
         return {"error": "Razorpay keys not configured in admin panel"}
     try:
+        payload = {
+            "amount": int(round(amount_inr * 100)),
+            "currency": "INR",
+            "description": description,
+            "notes": {"tg_id": str(tg_id), "source": "shayan_wallet"},
+        }
         r = requests.post(
             "https://api.razorpay.com/v1/payment_links",
             headers={"Authorization": f"Basic {_rp_auth()}", "Content-Type": "application/json"},
-            json={
-                "amount": int(round(amount_inr * 100)),
-                "currency": "INR",
-                "description": description,
-                "customer": {"name": f"User {tg_id}", "email": f"user{tg_id}@shayan.in", "contact": "9999999999"},
-                "notify": {"sms": False, "email": False},
-                "reminder_enable": False,
-                "notes": {"tg_id": str(tg_id), "source": "shayan_wallet"},
-            }, timeout=25)
+            json=payload, timeout=25)
         data = r.json()
         if r.status_code != 200 or "error" in data:
             err = data.get("error", {})
@@ -423,7 +427,7 @@ def _tg_video(chat_id, file_id, caption=None):
     return _tg_api("sendVideo", **params)
 
 def _public_base():
-    return (get_public_url() or "http://localhost:5000").rstrip("/")
+    return (get_public_url() or request.host_url.rstrip("/") or "http://localhost:5000").rstrip("/")
 
 def _gen_password(n=12):
     alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
@@ -456,7 +460,7 @@ def notify_channel(tg_id, username, product_name, amount, wallet_balance, api_ke
     if not ch: return
     text = (
         f"🛒 <b>NEW API PURCHASE</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"👤 <b>User:</b> @{username or 'N/A'}\n"
         f"🆔 <b>TG ID:</b> <code>{tg_id}</code>\n"
         f"📦 <b>API:</b> {product_name}\n"
@@ -469,26 +473,28 @@ def notify_channel(tg_id, username, product_name, amount, wallet_balance, api_ke
     except Exception: pass
 
 # ============================================================
-#              ENDPOINT DISPLAY (full URLs)
+#              FULL ENDPOINT URLS (no key/value shown)
 # ============================================================
 def format_endpoints(product):
-    """Full endpoint URLs, no real values shown."""
     base = _public_base()
     ends = (product.get("endpoints") or "").strip()
     if not ends or ends == "all":
-        return f"🌐 <code>{base}/api/&lt;endpoint&gt;?key=YOUR_KEY</code>"
-    lines = []
+        return [f"{base}/api/<endpoint>?key=YOUR_API_KEY"]
+    urls = []
     for eid in ends.split(","):
         eid = eid.strip()
         tool = TOOL_MAP.get(eid)
         if tool:
-            params_parts = "&amp;".join(f"{p}=YOUR_{p.upper()}" for p in tool["params"])
-            url = f"{base}/api/{eid}?key=YOUR_API_KEY&amp;{params_parts}"
-            lines.append(f"🔗 <code>{url}</code>")
-    return "\n".join(lines) if lines else "No endpoints configured"
+            params_parts = "&".join(f"{p}=YOUR_{p.upper()}" for p in tool["params"])
+            urls.append(f"{base}/api/{eid}?key=YOUR_API_KEY&{params_parts}")
+    return urls or [f"{base}/api/unknown?key=YOUR_API_KEY"]
+
+def format_endpoints_html(product):
+    urls = format_endpoints(product)
+    return "\n".join(f"🔗 <code>{u}</code>" for u in urls)
 
 # ============================================================
-#              KEYBOARDS · Colorful emoji-rich
+#              KEYBOARDS · 2-column modern API Shop
 # ============================================================
 def main_menu_kb(tg_id=None):
     kb = [
@@ -506,16 +512,24 @@ def back_kb(target="menu"):
     return {"inline_keyboard": [[{"text": "🏠 Back to Menu", "callback_data": target}]]}
 
 def shop_kb():
+    """2 columns per row modern layout for ALL active APIs."""
     products = db_fetch("SELECT * FROM api_products WHERE status='active' ORDER BY id")
     kb = []
     if not products:
         kb.append([{"text": "⚠️ No APIs yet — contact admin", "callback_data": "menu"}])
     else:
+        row = []
         for p in products:
             maint = p.get("maintenance", 0)
             icon = "🔧" if maint else "📦"
-            suffix = " 🔧" if maint else ""
-            kb.append([{"text": f"{icon} {p['name']}{suffix}", "callback_data": f"product_{p['id']}"}])
+            name = p["name"]
+            short = name if len(name) <= 18 else name[:17] + "…"
+            row.append({"text": f"{icon} {short}", "callback_data": f"product_{p['id']}"})
+            if len(row) == 2:
+                kb.append(row)
+                row = []
+        if row:
+            kb.append(row)
     kb.append([{"text": "🏠 Back to Menu", "callback_data": "menu"}])
     return {"inline_keyboard": kb}
 
@@ -532,12 +546,16 @@ def product_kb(pid):
     plans = [("1d", "📅 1 Day", "price_1d"), ("1w", "📅 1 Week", "price_1w"),
              ("1m", "📅 1 Month", "price_1m"), ("3m", "📅 3 Months", "price_3m"),
              ("lt", "♾ Lifetime", "price_lt")]
+    row = []
     for key, label, col in plans:
         price = p.get(col) or 0
         if price > 0:
-            kb.append([{"text": f"{label} — ₹{price}", "callback_data": f"buy_{pid}_{key}"}])
+            row.append({"text": f"{label} — ₹{price:.0f}", "callback_data": f"buy_{pid}_{key}"})
+            if len(row) == 2:
+                kb.append(row); row = []
+    if row: kb.append(row)
     if not kb:
-        kb.append([{"text": "⚠️ Pricing not set", "callback_data": "noop"}])
+        kb.append([{"text": "⚠️ Pricing not set by admin", "callback_data": "noop"}])
     kb.append([{"text": "🔙 Back to Shop", "callback_data": "shop"}])
     kb.append([{"text": "🏠 Main Menu", "callback_data": "menu"}])
     return {"inline_keyboard": kb}
@@ -553,7 +571,7 @@ def admin_menu_kb():
     ]}
 
 # ============================================================
-#              BOT TEXTS (emoji-rich)
+#              TEXTS
 # ============================================================
 WELCOME_TEXT = (
     "🔥 <b>Welcome to SHAYAN_EXPLORER API Store!</b> 🔥\n"
@@ -576,13 +594,14 @@ HOWTO_TEXT = (
     "3️⃣ Wallet credited automatically ✅\n"
     "4️⃣ Go to <b>🛒 API Shop</b>\n"
     "5️⃣ Select API → choose plan\n"
-    "6️⃣ Confirm purchase → key delivered!\n\n"
+    "6️⃣ Enter your Key Name / Owner (<b>by</b>) name\n"
+    "7️⃣ Key generated instantly with Copy buttons!\n\n"
     "✨ <b>Every API includes 5000 requests</b>\n"
     "📞 Need help? Tap <b>🆘 Help & Support</b>"
 )
 
 # ============================================================
-#              USER FLOWS
+#              USER VIEWS
 # ============================================================
 def show_profile(chat_id, message_id, tg_id):
     u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
@@ -605,7 +624,7 @@ def show_profile(chat_id, message_id, tg_id):
     _tg_edit(chat_id, message_id, text, back_kb("menu"))
 
 def show_orders(chat_id, message_id, tg_id):
-    orders = db_fetch("SELECT * FROM orders WHERE tg_id=? ORDER BY id DESC LIMIT 20", (tg_id,))
+    orders = db_fetch("SELECT * FROM orders WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tg_id,))
     if not orders:
         _tg_edit(chat_id, message_id,
                  "📦 <b>MY ORDERS</b>\n\n🛒 You haven't purchased any API yet.",
@@ -614,18 +633,27 @@ def show_orders(chat_id, message_id, tg_id):
                      [{"text": "🏠 Main Menu", "callback_data": "menu"}]
                  ]}); return
     lines = ["📦 <b>MY ORDERS</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
+    kb = []
     for o in orders:
         exp = parse_iso(o["expires_at"])
         exp_s = exp.strftime("%d %b %Y") if exp else "♾ Lifetime"
         is_exp = (exp and now_utc() >= exp)
-        status = "🔴 EXPIRED" if is_exp else "🟢 ACTIVE"
+        status = "🔴 EXPIRED" if is_exp else ("⏸ STOPPED" if o["status"] == "stopped" else "🟢 ACTIVE")
         lines.append(
             f"\n<b>#{o['id']} · {o['product_name']}</b>\n"
             f"   📅 {o['plan'].upper()} · ₹{o['amount']:.2f}\n"
             f"   {status} · exp {exp_s}\n"
             f"   🔑 <code>{o['api_key']}</code>"
         )
-    _tg_edit(chat_id, message_id, "\n".join(lines), back_kb("menu"))
+        row = [{"text": f"📋 Copy Key #{o['id']}", "copy_text": {"text": o["api_key"]}}]
+        if not is_exp:
+            if o["status"] == "active":
+                row.append({"text": f"⏸ Stop #{o['id']}", "callback_data": f"order_stop_{o['id']}"})
+            else:
+                row.append({"text": f"▶️ Start #{o['id']}", "callback_data": f"order_start_{o['id']}"})
+        kb.append(row)
+    kb.append([{"text": "🏠 Main Menu", "callback_data": "menu"}])
+    _tg_edit(chat_id, message_id, "\n".join(lines), {"inline_keyboard": kb})
 
 def show_wallet(chat_id, message_id, tg_id):
     u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
@@ -683,7 +711,7 @@ def show_tutorial(chat_id, message_id):
                  "🎬 <b>PURCHASE TUTORIAL</b>\n\n📭 No tutorial uploaded yet. Please contact support.",
                  back_kb("menu")); return
     _tg_edit(chat_id, message_id,
-             "🎬 <b>PURCHASE TUTORIAL</b>\n\n📺 Watch the videos below to learn how to purchase.",
+             "🎬 <b>PURCHASE TUTORIAL</b>\n\n📺 Watch the videos below:",
              back_kb("menu"))
     for r in rows[:3]:
         try: _tg_video(chat_id, r["file_id"], caption=f"🎬 <b>{r['title']}</b>")
@@ -704,14 +732,10 @@ def show_reseller(chat_id, message_id, tg_id):
         kb = {"inline_keyboard": [[{"text": "🛒 API Shop", "callback_data": "shop"}],
                                    [{"text": "🏠 Main Menu", "callback_data": "menu"}]]}
     elif status == "pending":
-        text = ("💼 <b>BECOME A RESELLER</b>\n\n"
-                "⏳ <b>Pending admin approval</b>\n\n"
-                "Please wait for confirmation.")
+        text = ("💼 <b>BECOME A RESELLER</b>\n\n⏳ <b>Pending admin approval</b>\n\nPlease wait for confirmation.")
         kb = back_kb("menu")
     elif status == "rejected":
-        text = ("💼 <b>BECOME A RESELLER</b>\n\n"
-                "❌ <b>Your application was rejected.</b>\n\n"
-                "Contact support for more info.")
+        text = ("💼 <b>BECOME A RESELLER</b>\n\n❌ <b>Application rejected.</b>\n\nContact support.")
         kb = back_kb("menu")
     else:
         price = float(get_setting("reseller_price", "149"))
@@ -743,15 +767,12 @@ def handle_reseller_apply(chat_id, message_id, tg_id):
     if u["wallet"] < price:
         _tg_answer_cb(message_id, "Insufficient balance", True)
         _tg_edit(chat_id, message_id,
-                 f"❌ <b>Insufficient Balance</b>\n\n"
-                 f"💰 Wallet: ₹{u['wallet']:.2f}\n"
-                 f"💳 Required: ₹{price:.0f}",
+                 f"❌ <b>Insufficient Balance</b>\n\n💰 Wallet: ₹{u['wallet']:.2f}\n💳 Required: ₹{price:.0f}",
                  back_kb("reseller")); return
     new_bal = round(u["wallet"] - price, 2)
     db_write("UPDATE users SET wallet=?, reseller_status='pending' WHERE tg_id=?", (new_bal, tg_id))
     db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,description,created_at) VALUES (?,?,?,?,?,?)",
              (tg_id, price, "deduct", "success", "Reseller monthly fee", iso(now_utc())))
-    # Notify admin
     admin_chat = get_bot_chat()
     if admin_chat:
         _tg_send(admin_chat,
@@ -766,21 +787,19 @@ def handle_reseller_apply(chat_id, message_id, tg_id):
              back_kb("menu"))
 
 # ============================================================
-#              BUY API
+#              BUY FLOW · Ask Key Name / Owner (by) first!
 # ============================================================
 PLAN_DAYS = {"1d": 1, "1w": 7, "1m": 30, "3m": 90, "lt": 36500}
 PLAN_LABEL = {"1d": "📅 1 Day", "1w": "📅 1 Week", "1m": "📅 1 Month", "3m": "📅 3 Months", "lt": "♾ Lifetime"}
 
-def handle_buy(chat_id, message_id, cb_id, tg_id, pid, plan):
+def start_buy(chat_id, message_id, cb_id, tg_id, pid, plan):
     p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
     if not p:
         _tg_answer_cb(cb_id, "Product not found", True); return
     if p.get("maintenance"):
         _tg_answer_cb(cb_id, "🔧 Under maintenance", True)
         _tg_edit(chat_id, message_id,
-                 f"🔧 <b>{p['name']}</b>\n\n"
-                 f"⚠️ This API is currently <b>under maintenance</b>.\n\n"
-                 f"Please try again later.",
+                 f"🔧 <b>{p['name']}</b>\n\n⚠️ This API is currently <b>under maintenance</b>.",
                  back_kb("shop")); return
     price_map = {"1d": p["price_1d"], "1w": p["price_1w"], "1m": p["price_1m"],
                  "3m": p["price_3m"], "lt": p["price_lt"]}
@@ -792,7 +811,7 @@ def handle_buy(chat_id, message_id, cb_id, tg_id, pid, plan):
     if not user:
         _tg_answer_cb(cb_id, "User error", True); return
     is_reseller = (user["reseller_status"] == "approved")
-    final_price = price * 0.5 if is_reseller else price
+    final_price = round(price * 0.5 if is_reseller else price, 2)
     if user["wallet"] < final_price:
         _tg_answer_cb(cb_id, "Insufficient balance", True)
         _tg_edit(chat_id, message_id,
@@ -806,6 +825,38 @@ def handle_buy(chat_id, message_id, cb_id, tg_id, pid, plan):
                      [{"text": "🏠 Main Menu", "callback_data": "menu"}]
                  ]}); return
 
+    # Ask for Key Name / Owner (by) name before generating key!
+    TG_STATE[tg_id] = {"step": "awaiting_buy_name",
+                       "data": {"pid": pid, "plan": plan, "price": final_price, "is_reseller": is_reseller}}
+    _tg_answer_cb(cb_id)
+    _tg_edit(chat_id, message_id,
+             f"✏️ <b>ENTER YOUR KEY NAME / OWNER (BY) NAME</b>\n"
+             f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+             f"📦 <b>API:</b> {p['name']}\n"
+             f"📅 <b>Plan:</b> {PLAN_LABEL[plan]}\n"
+             f"💰 <b>Price to Pay:</b> ₹{final_price:.2f}\n\n"
+             f"📝 <b>Please type the name you want on the API key / owner (by):</b>\n"
+             f"<i>Example: <code>Shayan</code> or <code>MyStore</code></i>",
+             {"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": f"product_{pid}"}]]})
+
+def complete_buy_with_name(chat_id, tg_id, custom_name):
+    state = TG_STATE.get(tg_id)
+    if not state or state.get("step") != "awaiting_buy_name": return
+    TG_STATE.pop(tg_id, None)
+    data = state["data"]
+    pid = data["pid"]; plan = data["plan"]; final_price = data["price"]
+    custom_name = (custom_name or "").strip()[:40] or "SHAYAN_EXPLORER"
+
+    p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
+    if not p:
+        _tg_send(chat_id, "❌ Product not found"); return
+    if p.get("maintenance"):
+        _tg_send(chat_id, "🔧 API is under maintenance"); return
+
+    user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    if not user or user["wallet"] < final_price:
+        _tg_send(chat_id, "❌ Insufficient wallet balance."); return
+
     new_balance = round(user["wallet"] - final_price, 2)
     db_write("UPDATE users SET wallet=? WHERE tg_id=?", (new_balance, tg_id))
     db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,description,created_at) VALUES (?,?,?,?,?,?)",
@@ -814,36 +865,43 @@ def handle_buy(chat_id, message_id, cb_id, tg_id, pid, plan):
     key = "FT-" + secrets.token_hex(10).upper()
     days = PLAN_DAYS[plan]
     expires_at = iso(now_utc() + timedelta(days=days)) if plan != "lt" else None
+    tools_val = p["endpoints"] if p.get("endpoints") else "all"
+
     db_write("INSERT INTO api_keys(key,name,by_name,tools,created_at,expires_at,req_limit,req_count,status,price,note) VALUES (?,?,?,?,?,?,5000,0,'active',?,?)",
-             (key, user["username"] or str(tg_id), p["name"],
-              p["endpoints"] if p.get("endpoints") else "all",
+             (key, custom_name, custom_name, tools_val,
               iso(now_utc()), expires_at, final_price,
-              f"Marketplace order · {p['name']} ({PLAN_LABEL[plan]})"))
+              f"Marketplace order · {p['name']} ({PLAN_LABEL[plan]}) · by {custom_name}"))
     db_write("INSERT INTO orders(tg_id,product_id,product_name,plan,amount,api_key,expires_at,status,created_at) VALUES (?,?,?,?,?,?,?,'active',?)",
              (tg_id, pid, p["name"], plan, final_price, key, expires_at, iso(now_utc())))
     notify_channel(tg_id, user.get("username", ""), p["name"], final_price, new_balance, key)
 
     exp_str = parse_iso(expires_at).strftime("%d %b %Y · %H:%M UTC") if expires_at else "♾ Lifetime"
-    base_url = _public_base()
-    ep_display = format_endpoints(p)
-    reseller_note = "\n🎉 <b>Reseller discount applied!</b>" if is_reseller else ""
-    _tg_answer_cb(cb_id, "✅ Purchase successful!")
-    _tg_edit(chat_id, message_id,
+    ep_urls = format_endpoints(p)
+    ep_html = "\n".join(f"🔗 <code>{u}</code>" for u in ep_urls)
+    reseller_note = "\n🎉 <b>Reseller 50% discount applied!</b>" if data.get("is_reseller") else ""
+
+    kb = [
+        [{"text": "📋 Copy API Key", "copy_text": {"text": key}}],
+    ]
+    for i, u in enumerate(ep_urls[:2]):
+        kb.append([{"text": f"📋 Copy Endpoint #{i+1}", "copy_text": {"text": u}}])
+    kb.append([{"text": "📦 My Orders", "callback_data": "orders"},
+               {"text": "🏠 Main Menu", "callback_data": "menu"}])
+
+    _tg_send(chat_id,
              f"✅ <b>PURCHASE SUCCESSFUL!</b>\n"
              f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
              f"📦 <b>API:</b> {p['name']}\n"
+             f"👤 <b>Owner (by):</b> <b>{custom_name}</b>\n"
              f"📅 <b>Plan:</b> {PLAN_LABEL[plan]}\n"
              f"💰 <b>Paid:</b> ₹{final_price:.2f}{reseller_note}\n"
              f"💳 <b>New Balance:</b> ₹{new_balance:.2f}\n\n"
              f"🔑 <b>API Key:</b>\n<code>{key}</code>\n\n"
-             f"🌐 <b>Endpoints:</b>\n{ep_display}\n\n"
+             f"🌐 <b>Endpoints (replace YOUR_... with values):</b>\n{ep_html}\n\n"
              f"⏰ <b>Expires:</b> {exp_str}\n"
              f"📊 <b>Limit:</b> 5000 requests\n\n"
-             f"<i>💡 Save your key — it's also in 📦 My Order.</i>",
-             {"inline_keyboard": [
-                 [{"text": "📦 My Orders", "callback_data": "orders"}],
-                 [{"text": "🏠 Main Menu", "callback_data": "menu"}]
-             ]})
+             f"<i>💡 Tap 📋 Copy buttons below or tap code block to copy.</i>",
+             {"inline_keyboard": kb})
 
 # ============================================================
 #              ADD FUND · Payment Link + QR
@@ -852,8 +910,7 @@ def start_addfund(chat_id, message_id, cb_id, tg_id):
     if not get_razorpay_id() or not get_razorpay_secret():
         _tg_answer_cb(cb_id, "Gateway not configured", True)
         _tg_edit(chat_id, message_id,
-                 "⚠️ <b>Payment gateway not configured.</b>\n\n"
-                 "Please contact admin.",
+                 "⚠️ <b>Payment gateway not configured.</b>\n\nPlease contact admin.",
                  back_kb("menu")); return
     TG_STATE[tg_id] = {"step": "awaiting_fund_amount"}
     _tg_answer_cb(cb_id)
@@ -909,14 +966,15 @@ def handle_fund_amount(chat_id, tg_id, text):
     msg = _tg_photo(chat_id, qr_url, caption=caption,
                     reply_markup={"inline_keyboard": [
                         [{"text": "🔗 Pay via Link", "url": short_url}],
+                        [{"text": "📋 Copy Link", "copy_text": {"text": short_url}}],
                         [{"text": "❌ Cancel", "callback_data": "menu"}]
                     ]})
     if not msg or not msg.get("ok"):
-        # Fallback to text link
         msg = _tg_send(chat_id,
-                       f"💳 <b>Pay ₹{amt:.2f}</b>\n\n🔗 {short_url}\n\n<i>Wallet will be credited after payment.</i>",
+                       f"💳 <b>Pay ₹{amt:.2f}</b>\n\n🔗 {short_url}\n\n<i>Wallet credited after payment.</i>",
                        {"inline_keyboard": [
                            [{"text": "💳 Open Payment Page", "url": short_url}],
+                           [{"text": "📋 Copy Link", "copy_text": {"text": short_url}}],
                            [{"text": "❌ Cancel", "callback_data": "menu"}]
                        ]})
         if not msg or not msg.get("ok"):
@@ -943,12 +1001,12 @@ def poll_payment_link(chat_id, message_id, link_id, amount, tg_id):
             try: _tg_delete(chat_id, message_id)
             except Exception: pass
             _tg_send(chat_id,
-                     f"✅ <b>Payment Successful!</b>\n"
+                     f"✅ <b>Congratulations! Payment Done!</b>\n"
                      f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                     f"💰 <b>Added:</b> ₹{paid_amt:.2f}\n"
+                     f"💰 <b>Added to Wallet:</b> ₹{paid_amt:.2f}\n"
                      f"💳 <b>New Balance:</b> ₹{new_bal:.2f}\n"
                      f"🧾 <b>Payment ID:</b> <code>{res.get('id','')}</code>\n\n"
-                     f"🎉 Thank you for your purchase!",
+                     f"🎉 Your ₹{paid_amt:.2f} has been added to your fund!",
                      {"inline_keyboard": [
                          [{"text": "🛒 API Shop", "callback_data": "shop"}],
                          [{"text": "🏠 Main Menu", "callback_data": "menu"}]
@@ -956,7 +1014,6 @@ def poll_payment_link(chat_id, message_id, link_id, amount, tg_id):
             return
         if status in ("cancelled", "expired"):
             break
-    # Timeout
     db_write("UPDATE wallet_txns SET status='failed' WHERE razorpay_qr_id=?", (link_id,))
     try: _tg_delete(chat_id, message_id)
     except Exception: pass
@@ -967,7 +1024,7 @@ def poll_payment_link(chat_id, message_id, link_id, amount, tg_id):
              ]})
 
 # ============================================================
-#              ADMIN PANEL (inside bot)
+#              ADMIN PANEL (inside Telegram bot)
 # ============================================================
 def show_admin_menu(chat_id, message_id, tg_id, new=False):
     text = (
@@ -1012,15 +1069,19 @@ def show_admin_stats(chat_id, message_id):
     ]})
 
 def show_admin_users(chat_id, message_id):
-    users = db_fetch("SELECT * FROM users ORDER BY id DESC LIMIT 30")
+    users = db_fetch("SELECT * FROM users ORDER BY id DESC LIMIT 50")
     if not users:
         _tg_edit(chat_id, message_id, "👥 <b>USERS</b>\n\nNo users yet.",
                  {"inline_keyboard": [[{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}]]}); return
-    lines = ["👥 <b>USERS (recent 30)</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
+    lines = [f"👥 <b>USERS ({len(users)})</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
     kb = []
-    for u in users[:15]:
+    row = []
+    for u in users:
         lines.append(f"\n🆔 <code>{u['tg_id']}</code> · @{u['username'] or 'N/A'}\n   💰 ₹{u['wallet']:.2f} · 💼 {u['reseller_status']}")
-        kb.append([{"text": f"💰 {u['username'] or u['tg_id']} · ₹{u['wallet']:.0f}", "callback_data": f"adm_user_{u['tg_id']}"}])
+        row.append({"text": f"💰 {u['username'] or u['tg_id']} · ₹{u['wallet']:.0f}", "callback_data": f"adm_user_{u['tg_id']}"})
+        if len(row) == 2:
+            kb.append(row); row = []
+    if row: kb.append(row)
     kb.append([{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}])
     _tg_edit(chat_id, message_id, "\n".join(lines), {"inline_keyboard": kb})
 
@@ -1066,11 +1127,10 @@ def show_admin_products(chat_id, message_id):
     products = db_fetch("SELECT * FROM api_products ORDER BY id")
     if not products:
         _tg_edit(chat_id, message_id,
-                 "📦 <b>PRODUCTS</b>\n\nNo products yet.\n\n💡 Products auto-seed from API endpoints on first run.",
+                 "📦 <b>PRODUCTS</b>\n\nNo products yet.",
                  {"inline_keyboard": [[{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}]]}); return
-    lines = [f"📦 <b>PRODUCTS ({len(products)})</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
-    kb = []
-    for p in products[:15]:
+    lines = [f"📦 <b>ALL PRODUCTS ({len(products)})</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
+    for p in products:
         icon = "🔧" if p.get("maintenance") else ("🟢" if p["status"] == "active" else "🔴")
         prices = []
         if p["price_1d"]: prices.append(f"1d:₹{p['price_1d']:.0f}")
@@ -1079,8 +1139,17 @@ def show_admin_products(chat_id, message_id):
         if p["price_3m"]: prices.append(f"3m:₹{p['price_3m']:.0f}")
         if p["price_lt"]: prices.append(f"LT:₹{p['price_lt']:.0f}")
         price_s = " · ".join(prices) if prices else "⚠️ no prices"
-        lines.append(f"\n{icon} <b>{p['name']}</b>\n   💵 {price_s}")
-        kb.append([{"text": f"{icon} {p['name']}", "callback_data": f"adm_prod_{p['id']}"}])
+        lines.append(f"{icon} <b>{p['name']}</b> — {price_s}")
+    # 2 columns per row
+    kb = []
+    row = []
+    for p in products:
+        icon = "🔧" if p.get("maintenance") else ("🟢" if p["status"] == "active" else "🔴")
+        short = p["name"] if len(p["name"]) <= 17 else p["name"][:16] + "…"
+        row.append({"text": f"{icon} {short}", "callback_data": f"adm_prod_{p['id']}"})
+        if len(row) == 2:
+            kb.append(row); row = []
+    if row: kb.append(row)
     kb.append([{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}])
     _tg_edit(chat_id, message_id, "\n".join(lines), {"inline_keyboard": kb})
 
@@ -1088,7 +1157,7 @@ def show_admin_product(chat_id, message_id, pid):
     p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
     if not p:
         _tg_edit(chat_id, message_id, "❌ Product not found", back_kb("adm_products")); return
-    ep = format_endpoints(p)
+    ep = format_endpoints_html(p)
     maint = "🔧 ON" if p.get("maintenance") else "🟢 OFF"
     text = (
         f"📦 <b>{p['name']}</b>\n"
@@ -1102,12 +1171,12 @@ def show_admin_product(chat_id, message_id, pid):
         f"  3️⃣ 1 Month: ₹{p['price_1m']:.0f}\n"
         f"  4️⃣ 3 Months: ₹{p['price_3m']:.0f}\n"
         f"  5️⃣ Lifetime: ₹{p['price_lt']:.0f}\n\n"
-        f"🌐 <b>Endpoint:</b>\n{ep}"
+        f"🌐 <b>Endpoints:</b>\n{ep}"
     )
     kb = [
-        [{"text": f"🔧 Toggle Maintenance", "callback_data": f"adm_prod_maint_{pid}"}],
-        [{"text": "💲 Edit Prices", "callback_data": f"adm_prod_price_{pid}"}],
-        [{"text": "🔄 Toggle Active", "callback_data": f"adm_prod_status_{pid}"}],
+        [{"text": "🔧 Toggle Maintenance", "callback_data": f"adm_prod_maint_{pid}"}],
+        [{"text": "💲 Edit Prices", "callback_data": f"adm_prod_price_{pid}"},
+         {"text": "🔄 Toggle Active", "callback_data": f"adm_prod_status_{pid}"}],
         [{"text": "🗑 Delete", "callback_data": f"adm_prod_del_{pid}"}],
         [{"text": "« Products", "callback_data": "adm_products"}],
         [{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}]
@@ -1130,7 +1199,7 @@ def admin_toggle_product_status(chat_id, message_id, pid):
 
 def admin_delete_product(chat_id, message_id, pid):
     db_write("DELETE FROM api_products WHERE id=?", (pid,))
-    show_admin_products(chat_id, message_id)
+    _tg_send(chat_id, "🗑 Product deleted.", admin_menu_kb())
 
 def prompt_product_price(chat_id, message_id, tg_id, pid):
     TG_STATE[tg_id] = {"step": "adm_editprice", "data": {"pid": pid}}
@@ -1140,7 +1209,6 @@ def prompt_product_price(chat_id, message_id, tg_id, pid):
              "📝 <b>Send prices</b> in format:\n"
              "<code>1d=10 1w=50 1m=100 3m=250 lt=500</code>\n\n"
              "💡 Only include plans you want to change.\n"
-             "🆔 Example: <code>1m=100 1y=500</code>\n"
              "🎯 Use <code>0</code> to hide a plan.",
              {"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": f"adm_prod_{pid}"}]]})
 
@@ -1164,8 +1232,7 @@ def _process_product_price(chat_id, pid, text):
         _tg_send(chat_id, "❌ Invalid format. Send like <code>1d=10 1w=50</code>"); return
     sets = ", ".join(f"{k}=?" for k in updates)
     db_write(f"UPDATE api_products SET {sets} WHERE id=?", tuple(updates.values()) + (pid,))
-    _tg_send(chat_id, f"✅ <b>Prices updated</b>\n\n" + "\n".join(f"   {k}: ₹{v:.0f}" for k, v in updates.items()))
-    show_admin_products(chat_id, chat_id)  # will send new message
+    _tg_send(chat_id, "✅ <b>Prices updated!</b>\n\n" + "\n".join(f"   {k}: ₹{v:.0f}" for k, v in updates.items()))
 
 def show_admin_resellers(chat_id, message_id):
     rows = db_fetch("SELECT * FROM users WHERE reseller_status='pending' ORDER BY id DESC")
@@ -1174,7 +1241,7 @@ def show_admin_resellers(chat_id, message_id):
                  {"inline_keyboard": [[{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}]]}); return
     lines = ["💼 <b>PENDING RESELLERS</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
     kb = []
-    for u in rows[:15]:
+    for u in rows:
         lines.append(f"\n👤 @{u['username'] or 'N/A'} · 🆔 <code>{u['tg_id']}</code>")
         kb.append([
             {"text": f"✅ Approve @{u['username'] or u['tg_id']}", "callback_data": f"adm_res_approve_{u['tg_id']}"},
@@ -1192,15 +1259,14 @@ def admin_approve_reseller(chat_id, message_id, uid):
                  "🎉 <b>RESELLER APPROVED!</b>\n"
                  "━━━━━━━━━━━━━━━━━━━━━━\n\n"
                  "✅ You are now an official reseller.\n"
-                 "💰 You get <b>50% OFF</b> on every API purchase!\n\n"
-                 "✨ The discount is applied automatically.",
+                 "💰 You get <b>50% OFF</b> on every API purchase!",
                  {"inline_keyboard": [[{"text": "🛒 API Shop", "callback_data": "shop"}]]})
     except Exception: pass
     show_admin_resellers(chat_id, message_id)
 
 def admin_reject_reseller(chat_id, message_id, uid):
     db_write("UPDATE users SET reseller_status='rejected' WHERE tg_id=?", (uid,))
-    try: _tg_send(uid, "❌ <b>Reseller request rejected.</b>\n\nContact support for more info.")
+    try: _tg_send(uid, "❌ <b>Reseller request rejected.</b>")
     except Exception: pass
     show_admin_resellers(chat_id, message_id)
 
@@ -1209,8 +1275,7 @@ def prompt_admin_broadcast(chat_id, message_id, tg_id):
     _tg_edit(chat_id, message_id,
              "📢 <b>BROADCAST MESSAGE</b>\n"
              "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-             "📝 <b>Send the message text</b> to broadcast to all users:\n\n"
-             "💡 HTML formatting supported (<b>bold</b>, <i>italic</i>, <code>code</code>)",
+             "📝 <b>Send the message text</b> to broadcast to all users:",
              {"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "adm_menu"}]]})
 
 def _process_admin_broadcast(chat_id, text):
@@ -1230,12 +1295,12 @@ def show_admin_tutorials(chat_id, message_id):
     rows = db_fetch("SELECT * FROM tutorials ORDER BY id DESC")
     if not rows:
         _tg_edit(chat_id, message_id,
-                 "🎬 <b>TUTORIALS</b>\n\n📭 No tutorial videos uploaded.\n\n💡 Send a video message while in admin chat to upload.",
+                 "🎬 <b>TUTORIALS</b>\n\n📭 No tutorial videos.\n\n💡 Send a video while in admin chat to upload.",
                  {"inline_keyboard": [[{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}]]}); return
     lines = ["🎬 <b>TUTORIALS</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
     kb = []
     for r in rows[:10]:
-        lines.append(f"\n🎥 <b>{r['title']}</b>\n   📅 {r['created_at'][:10]}")
+        lines.append(f"\n🎥 <b>{r['title']}</b> · {r['created_at'][:10]}")
         kb.append([{"text": f"🗑 Delete: {r['title'][:30]}", "callback_data": f"adm_tut_del_{r['id']}"}])
     kb.append([{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}])
     _tg_edit(chat_id, message_id, "\n".join(lines), {"inline_keyboard": kb})
@@ -1264,8 +1329,7 @@ def admin_toggle_maint(chat_id, message_id):
     new_val = "0" if is_maintenance() else "1"
     set_setting("maintenance_mode", new_val)
     _tg_edit(chat_id, message_id,
-             f"🔧 <b>Maintenance Mode:</b> {'🔴 ON' if new_val == '1' else '🟢 OFF'}\n\n"
-             f"💡 Users will {'see a maintenance message' if new_val == '1' else 'use the bot normally'}.",
+             f"🔧 <b>Maintenance Mode:</b> {'🔴 ON' if new_val == '1' else '🟢 OFF'}",
              {"inline_keyboard": [[{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}]]})
 
 # ============================================================
@@ -1285,7 +1349,6 @@ def tg_handle_update(update):
             _tg_edit(chat_id, message_id, "🔧 <b>Bot is under maintenance.</b>\n\nPlease try again later.")
             return
 
-        # Admin-only callbacks
         if data.startswith("adm_") and not is_admin_user(chat_id):
             _tg_answer_cb(cb["id"], "⛔ Admin only", True); return
 
@@ -1320,6 +1383,22 @@ def tg_handle_update(update):
             _tg_answer_cb(cb["id"]); handle_reseller_apply(chat_id, message_id, tg_id)
         elif data == "noop":
             _tg_answer_cb(cb["id"])
+        elif data.startswith("order_stop_"):
+            oid = int(data.split("_")[-1])
+            o = db_one("SELECT * FROM orders WHERE id=? AND tg_id=?", (oid, tg_id))
+            if o:
+                db_write("UPDATE orders SET status='stopped' WHERE id=?", (oid,))
+                db_write("UPDATE api_keys SET status='suspended' WHERE key=?", (o["api_key"],))
+                _tg_answer_cb(cb["id"], "⏸ API Stopped", True)
+                show_orders(chat_id, message_id, tg_id)
+        elif data.startswith("order_start_"):
+            oid = int(data.split("_")[-1])
+            o = db_one("SELECT * FROM orders WHERE id=? AND tg_id=?", (oid, tg_id))
+            if o:
+                db_write("UPDATE orders SET status='active' WHERE id=?", (oid,))
+                db_write("UPDATE api_keys SET status='active' WHERE key=?", (o["api_key"],))
+                _tg_answer_cb(cb["id"], "▶️ API Restarted", True)
+                show_orders(chat_id, message_id, tg_id)
         elif data.startswith("product_"):
             _tg_answer_cb(cb["id"])
             pid = int(data.split("_")[1])
@@ -1332,7 +1411,7 @@ def tg_handle_update(update):
                          f"⚠️ This API is currently <b>under maintenance</b>.\n\n"
                          f"Please try again later.",
                          back_kb("shop")); return
-            ep = format_endpoints(p)
+            ep = format_endpoints_html(p)
             desc = p.get("description") or "No description"
             text = (
                 f"📦 <b>{p['name']}</b>\n"
@@ -1345,7 +1424,7 @@ def tg_handle_update(update):
             _tg_edit(chat_id, message_id, text, product_kb(pid))
         elif data.startswith("buy_"):
             parts = data.split("_")
-            handle_buy(chat_id, message_id, cb["id"], tg_id, int(parts[1]), parts[2])
+            start_buy(chat_id, message_id, cb["id"], tg_id, int(parts[1]), parts[2])
         # --- Admin callbacks ---
         elif data == "adm_menu":
             _tg_answer_cb(cb["id"]); show_admin_menu(chat_id, message_id, tg_id)
@@ -1360,10 +1439,7 @@ def tg_handle_update(update):
         elif data == "adm_wallet":
             _tg_answer_cb(cb["id"])
             _tg_edit(chat_id, message_id,
-                     "💰 <b>WALLET MANAGEMENT</b>\n"
-                     "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                     "👉 Go to 👥 Users → select a user → Add/Remove Fund.\n\n"
-                     "💡 Also available in web admin panel.",
+                     "💰 <b>WALLET MANAGEMENT</b>\n\n👉 Go to 👥 Users → select user → Add/Remove Fund.",
                      {"inline_keyboard": [[{"text": "👥 Users", "callback_data": "adm_users"}],
                                            [{"text": "🔐 Admin Menu", "callback_data": "adm_menu"}]]})
         elif data == "adm_broadcast":
@@ -1375,8 +1451,7 @@ def tg_handle_update(update):
         elif data == "adm_maint":
             _tg_answer_cb(cb["id"]); admin_toggle_maint(chat_id, message_id)
         elif data == "adm_close":
-            _tg_answer_cb(cb["id"])
-            _tg_delete(chat_id, message_id)
+            _tg_answer_cb(cb["id"]); _tg_delete(chat_id, message_id)
         elif data.startswith("adm_user_addfund_"):
             _tg_answer_cb(cb["id"])
             prompt_user_fund(chat_id, message_id, tg_id, int(data.split("_")[-1]), "add")
@@ -1475,6 +1550,8 @@ def tg_handle_update(update):
         step = state.get("step", "")
         if step == "awaiting_fund_amount":
             handle_fund_amount(chat_id, tg_id, text); return
+        if step == "awaiting_buy_name":
+            complete_buy_with_name(chat_id, tg_id, text); return
         if step == "adm_addfund_amount":
             try: amt = float(text.replace("₹", "").strip())
             except: _tg_send(chat_id, "❌ Invalid amount"); return
@@ -1563,23 +1640,32 @@ def start_bot_thread():
     t.start()
 
 # ============================================================
-#              PROXY API
+#              PROXY API (Fixed path routing, never HTML 404)
 # ============================================================
-@app.route("/api/<tool_id>", methods=["GET"])
+@app.route("/api", defaults={"tool_id": ""}, methods=["GET", "POST"])
+@app.route("/api/", defaults={"tool_id": ""}, methods=["GET", "POST"])
+@app.route("/api/<path:tool_id>", methods=["GET", "POST"], strict_slashes=False)
 def proxy(tool_id):
+    tool_id = (tool_id or "").strip("/")
     t = TOOL_MAP.get(tool_id)
-    if not t: return jsonify(ok=False, error="Unknown endpoint"), 404
+    if not t:
+        return jsonify(
+            ok=False,
+            error="Unknown endpoint",
+            message=f"Endpoint '/api/{tool_id}' not found.",
+            valid_endpoints=list(TOOL_MAP.keys()),
+            brand=BRAND
+        ), 404
     if is_maintenance():
-        return jsonify(ok=False, error="Service under maintenance"), 503
-    # Check if the product containing this tool is under maintenance
+        return jsonify(ok=False, error="Service under maintenance", brand=BRAND), 503
     prod = db_one("SELECT * FROM api_products WHERE endpoints LIKE ? AND maintenance = 1", (f"%{tool_id}%",))
     if prod:
-        return jsonify(ok=False, error=f"API '{prod['name']}' is under maintenance"), 503
+        return jsonify(ok=False, error=f"API '{prod['name']}' is under maintenance", brand=BRAND), 503
 
-    user_key = (request.args.get("key") or "").strip()
+    user_key = (request.args.get("key") or request.form.get("key") or "").strip()
     if not user_key:
         return _err_response("missing", "🔑 Missing API Key",
-            "Pass your key as a query parameter.", f"💎 Get a key from @{TELEGRAM_CONTACT}", 401)
+            "Pass your key as a query parameter: ?key=YOUR_KEY", f"💎 Get a key from @{TELEGRAM_CONTACT}", 401)
 
     row, err = check_key(user_key, tool_id)
     if err:
@@ -1589,7 +1675,7 @@ def proxy(tool_id):
 
     params = {}
     for p in t["params"]:
-        v = (request.args.get(p) or "").strip()
+        v = (request.args.get(p) or request.form.get(p) or "").strip()
         if not v: return jsonify(ok=False, error=f"Missing parameter '{p}'"), 400
         params[p] = v
 
@@ -1638,6 +1724,12 @@ def proxy(tool_id):
              (iso(now_utc()), row["id"]))
     log_request(user_key, row["name"], tool_id, str(params), "OK")
     return Response(content, status=up.status_code, content_type=ctype)
+
+@app.errorhandler(404)
+def handle_404(e):
+    if request.path.startswith("/api"):
+        return jsonify(ok=False, error="Endpoint not found", path=request.path, brand=BRAND), 404
+    return e
 
 # ============================================================
 #              WEB ROUTES
@@ -1749,7 +1841,7 @@ def api_keys_create():
     if db_one("SELECT id FROM api_keys WHERE key = ?", (key,)):
         return jsonify(ok=False, error="This key exists"), 409
     name = (d.get("name") or "").strip()[:60] or "unnamed"
-    by_name = (d.get("by_name") or "").strip()[:60]
+    by_name = (d.get("by_name") or "").strip()[:60] or "SHAYAN_EXPLORER"
     tools = d.get("tools") or ["all"]
     if isinstance(tools, str): tools = [x.strip() for x in tools.split(",") if x.strip()]
     tools = [t for t in tools if t in TOOL_MAP]
@@ -2212,7 +2304,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
 .btn.red{border-color:rgba(255,77,109,.45);background:rgba(255,77,109,.12);color:#ffb3c1}
 .btn.green{border-color:rgba(34,224,138,.45);background:rgba(34,224,138,.12);color:#9ff5cd}
 .btn.amber{border-color:rgba(255,176,32,.45);background:rgba(255,176,32,.12);color:#ffd894}
-.btn.sm{padding:7px 11px;font-size:10.5px;letter-spacing:.8px}
+.btn.sm{padding:6px 10px;font-size:10px;letter-spacing:.8px;border-radius:8px}
 .btn.loading{color:transparent;pointer-events:none;position:relative}
 .btn.loading::after{content:"";position:absolute;inset:0;margin:auto;width:16px;height:16px;
   border:2px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:spin .7s linear infinite}
@@ -2235,22 +2327,22 @@ tr:hover td{background:rgba(0,229,255,.04)}
 .b-exp{background:rgba(255,77,109,.13);color:var(--red);border:1px solid rgba(255,77,109,.35)}
 .b-pending{background:rgba(255,176,32,.13);color:var(--amber);border:1px solid rgba(255,176,32,.35)}
 .b-maint{background:rgba(139,92,246,.13);color:#c4b5fd;border:1px solid rgba(139,92,246,.4)}
-.acts{display:flex;gap:6px;flex-wrap:wrap}
+.acts{display:flex;gap:5px;flex-wrap:wrap}
 .modal{position:fixed;inset:0;z-index:200;display:none;align-items:center;justify-content:center;
-  padding:18px;background:rgba(2,6,14,.85);backdrop-filter:blur(7px)}
+  padding:14px;background:rgba(2,6,14,.88);backdrop-filter:blur(7px)}
 .modal.show{display:flex}
-.modal-box{width:100%;max-width:660px;max-height:90vh;overflow-y:auto;border-radius:20px;padding:26px;
+.modal-box{width:100%;max-width:640px;max-height:92vh;overflow-y:auto;border-radius:20px;padding:22px;
   background:linear-gradient(160deg,rgba(13,24,42,.98),rgba(5,10,20,.99));
   border:1px solid rgba(0,229,255,.3);box-shadow:0 50px 110px -40px rgba(0,229,255,.85)}
 .modal-box h2{margin:0 0 4px;font-size:15px;letter-spacing:2px}
 .modal-box p.hint{margin:0 0 8px;font-size:11px;color:var(--mut)}
-.row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.toolgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px;max-height:210px;
-  overflow-y:auto;padding:10px;border-radius:12px;background:rgba(2,8,16,.6);border:1px solid rgba(0,229,255,.12)}
-.tool-item{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:9px;cursor:pointer;
-  font-size:11.4px;color:var(--mut)}
-.tool-item:hover{background:rgba(0,229,255,.07);color:var(--txt)}
-.tool-item input{width:15px;height:15px;accent-color:#00e5ff}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.toolgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px;max-height:200px;
+  overflow-y:auto;padding:8px;border-radius:12px;background:rgba(2,8,16,.6);border:1px solid rgba(0,229,255,.12)}
+.tool-item{display:flex;align-items:center;gap:6px;padding:6px 7px;border-radius:8px;cursor:pointer;
+  font-size:10.8px;color:var(--mut);border:1px solid transparent}
+.tool-item:hover{background:rgba(0,229,255,.07);color:var(--txt);border-color:rgba(0,229,255,.15)}
+.tool-item input{width:14px;height:14px;accent-color:#00e5ff;flex:0 0 14px}
 .quick{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 .empty{padding:30px;text-align:center;color:var(--mut);font-size:12px}
 #toasts{position:fixed;top:16px;right:16px;z-index:999;display:flex;flex-direction:column;gap:9px;max-width:340px}
@@ -2263,9 +2355,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
 .toast.ok{border-color:rgba(34,224,138,.55);color:#a8f7d2}
 .toast.ok::before{content:"✓"}
 @keyframes slideIn{from{opacity:0;transform:translateX(30px)}to{opacity:1;transform:none}}
-.copy-inline{padding:5px 9px;border-radius:7px;border:1px solid rgba(0,229,255,.35);
-  background:rgba(0,229,255,.09);color:#8ce8ff;font-size:10px;font-weight:800;cursor:pointer;font-family:inherit;white-space:nowrap}
-.copy-inline:hover{background:rgba(0,229,255,.22);color:#fff}
 .toggle{position:relative;display:inline-block;width:50px;height:26px}
 .toggle input{display:none}
 .toggle .slider{position:absolute;inset:0;border-radius:26px;background:rgba(255,77,109,.3);
@@ -2274,6 +2363,8 @@ tr:hover td{background:rgba(0,229,255,.04)}
   top:2px;left:2px;transition:.3s}
 .toggle input:checked + .slider{background:rgba(34,224,138,.4);border-color:rgba(34,224,138,.5)}
 .toggle input:checked + .slider:before{transform:translateX(24px)}
+.doc-item{padding:12px;border-radius:12px;background:rgba(2,8,16,.6);
+  border:1px solid rgba(0,229,255,.1);margin-bottom:10px}
 @media(max-width:1100px){.g4{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:860px){
   .sidebar{position:fixed;left:0;top:0;height:100vh;transform:translateX(-105%)}
@@ -2345,7 +2436,7 @@ tr:hover td{background:rgba(0,229,255,.04)}
             <input class="search" id="keySearch" placeholder="Search..." oninput="loadKeys()">
             <button class="btn" onclick="openKeyModal()">+ GENERATE KEY</button></div>
           <div class="tbl-wrap"><table>
-            <thead><tr><th>Key</th><th>Name</th><th>Tools</th><th>Expiry</th><th>Used/Limit</th><th>Price</th><th>Status</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Key</th><th>Name</th><th>By</th><th>Tools</th><th>Expiry</th><th>Used/Limit</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody id="keysBody"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
           </table></div>
         </div>
@@ -2471,36 +2562,48 @@ tr:hover td{background:rgba(0,229,255,.04)}
   </div>
 </div>
 
+<!-- KEY MODAL with restored SELECT ALL, examples, 2-col grid -->
 <div class="modal" id="keyModal"><div class="modal-box">
   <h2 id="modalTitle">GENERATE KEY</h2>
+  <p class="hint">Custom or auto-generated key · choose tools · set expiry</p>
   <label class="fl">API Key</label>
-  <div style="display:flex;gap:8px"><input id="kKey" placeholder="auto"><button class="btn ghost" onclick="randomKey()">🎲</button></div>
-  <label class="fl">Name</label><input id="kName">
-  <label class="fl">By</label><input id="kByName">
+  <div style="display:flex;gap:8px">
+    <input id="kKey" placeholder="Leave empty for auto (FT-XXXXXXXXXXXX)">
+    <button class="btn ghost" onclick="randomKey()">🎲</button>
+  </div>
+  <label class="fl">Key Name</label>
+  <input id="kName" placeholder="e.g. customer name / label">
+  <label class="fl">Owner Name / "By" (shown as 'by' in API response)</label>
+  <input id="kByName" placeholder="SHAYAN_EXPLORER (default)">
   <div class="row2">
-    <div><label class="fl">Req Limit</label><input id="kLimit" type="number" value="0"></div>
+    <div><label class="fl">Req Limit (0 = unlimited)</label><input id="kLimit" type="number" value="0"></div>
     <div><label class="fl">Price ₹</label><input id="kPrice" type="number" value="0"></div>
   </div>
   <label class="fl">Expiry</label><input id="kExpiry" type="datetime-local">
   <div class="quick">
     <button class="btn ghost sm" onclick="setExpiry(3600000)">+1h</button>
+    <button class="btn ghost sm" onclick="setExpiry(21600000)">+6h</button>
     <button class="btn ghost sm" onclick="setExpiry(86400000)">+1d</button>
     <button class="btn ghost sm" onclick="setExpiry(604800000)">+7d</button>
     <button class="btn ghost sm" onclick="setExpiry(2592000000)">+30d</button>
   </div>
-  <label class="fl">Tools</label><div class="toolgrid" id="toolGrid"></div>
-  <label class="fl">Note</label><input id="kNote">
+  <label class="fl" style="display:flex;align-items:center;gap:10px">
+    <span id="toolsCountLabel">Allowed Tools</span>
+    <button class="btn ghost sm" type="button" onclick="toggleAllTools()" id="selAllBtn">SELECT ALL</button>
+  </label>
+  <div class="toolgrid" id="toolGrid"></div>
+  <label class="fl">Note</label><input id="kNote" placeholder="optional note">
   <div style="display:flex;gap:10px;margin-top:20px">
-    <button class="btn" style="flex:1" id="saveKeyBtn" onclick="saveKey()">SAVE</button>
+    <button class="btn" style="flex:1" id="saveKeyBtn" onclick="saveKey()">SAVE KEY</button>
     <button class="btn ghost" onclick="closeModal('keyModal')">CANCEL</button>
   </div>
 </div></div>
 
 <div class="modal" id="productModal"><div class="modal-box">
   <h2 id="pModalTitle">ADD PRODUCT</h2>
-  <label class="fl">Name</label><input id="pName">
-  <label class="fl">Description</label><input id="pDesc">
-  <label class="fl">Endpoints (comma tool IDs or "all")</label><input id="pEndpoints">
+  <label class="fl">Name</label><input id="pName" placeholder="e.g. Instagram Info">
+  <label class="fl">Description</label><input id="pDesc" placeholder="Short description">
+  <label class="fl">Endpoints (comma tool IDs or "all")</label><input id="pEndpoints" placeholder="insta or insta,email">
   <div class="row2">
     <div><label class="fl">1 Day ₹</label><input id="p1d" type="number" value="0"></div>
     <div><label class="fl">1 Week ₹</label><input id="p1w" type="number" value="0"></div>
@@ -2539,8 +2642,8 @@ const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<'
 function toast(msg, type='ok'){
   const d = document.createElement('div'); d.className = 'toast ' + type; d.textContent = msg;
   $('#toasts').appendChild(d);
-  setTimeout(()=>{ d.style.opacity='0'; d.style.transition='.3s'; }, 2600);
-  setTimeout(()=> d.remove(), 3000);
+  setTimeout(()=>{ d.style.opacity='0'; d.style.transition='.3s'; }, 2800);
+  setTimeout(()=> d.remove(), 3200);
 }
 async function jget(url){
   const r = await fetch(url, {credentials:'same-origin'});
@@ -2613,10 +2716,11 @@ async function loadKeys(){
     const lim = k.req_limit > 0 ? (k.req_count + ' / ' + k.req_limit) : (k.req_count + ' / ∞');
     const tools = k.tools === 'all' ? '<b style="color:#22e08a">ALL</b>' : esc(k.tools);
     return '<tr><td><span class="mono">'+esc(k.key)+'</span></td><td>'+esc(k.name)+'</td>' +
-      '<td style="font-size:10.6px;max-width:170px">'+tools+'</td>' +
-      '<td style="font-size:10.6px">'+exp+'</td><td>'+esc(lim)+'</td><td>₹'+(k.price||0)+'</td>' +
+      '<td style="font-size:11px">'+esc(k.by_name||'—')+'</td>' +
+      '<td style="font-size:10.6px;max-width:150px">'+tools+'</td>' +
+      '<td style="font-size:10.6px">'+exp+'</td><td>'+esc(lim)+'</td>' +
       '<td>'+badge+'</td><td><div class="acts">' +
-      '<button class="btn ghost sm" data-act="copy" data-key="'+esc(k.key)+'">COPY</button>' +
+      '<button class="btn ghost sm" data-act="copy" data-key="'+esc(k.key)+'">📋 COPY</button>' +
       '<button class="btn ghost sm" data-act="edit" data-id="'+k.id+'">EDIT</button>' +
       '<button class="btn amber sm" data-act="reset" data-id="'+k.id+'">RESET</button>' +
       '<button class="btn green sm" data-act="toggle" data-id="'+k.id+'" data-status="'+k.status+'">'+(k.status==='active'?'SUSP':'UNSUSP')+'</button>' +
@@ -2667,6 +2771,22 @@ function randomKey(){
   for(let i=0;i<16;i++) out += chars[Math.floor(Math.random()*chars.length)];
   $('#kKey').value = out;
 }
+function toggleAllTools(){
+  const boxes = $$('.toolChk');
+  const allChecked = boxes.length && boxes.every(b => b.checked);
+  boxes.forEach(b => b.checked = !allChecked);
+  updateSelAllBtn();
+}
+function updateSelAllBtn(){
+  const boxes = $$('.toolChk');
+  const checkedCount = boxes.filter(b => b.checked).length;
+  const allChecked = boxes.length && checkedCount === boxes.length;
+  $('#selAllBtn').textContent = allChecked ? 'UNSELECT ALL' : 'SELECT ALL';
+  $('#toolsCountLabel').textContent = `Allowed Tools (${checkedCount}/${boxes.length})`;
+}
+document.addEventListener('change', e => {
+  if(e.target.classList && e.target.classList.contains('toolChk')) updateSelAllBtn();
+});
 async function openKeyModal(k){
   EDIT_ID = k ? k.id : null;
   $('#modalTitle').textContent = k ? 'EDIT KEY' : 'GENERATE KEY';
@@ -2686,6 +2806,7 @@ async function openKeyModal(k){
   $('#toolGrid').innerHTML = allTools.map(t =>
     '<label class="tool-item"><input type="checkbox" class="toolChk" value="'+esc(t.id)+'"'+((all||sel.includes(t.id))?' checked':'')+'> '+esc(t.label)+'</label>'
   ).join('');
+  updateSelAllBtn();
   $('#keyModal').classList.add('show'); document.body.style.overflow = 'hidden';
 }
 async function saveKey(){
@@ -2701,8 +2822,10 @@ async function saveKey(){
   let r;
   if(EDIT_ID) r = await jsend('/admin/api/keys/'+EDIT_ID, 'PATCH', payload, btn);
   else { payload.key = $('#kKey').value.trim(); r = await jsend('/admin/api/keys', 'POST', payload, btn); }
-  if(r && r.ok){ toast(EDIT_ID?'Updated':'Generated'); closeModal('keyModal'); loadKeys(); }
-  else toast(r && r.error || 'Failed','err');
+  if(r && r.ok){
+    toast(EDIT_ID?'Updated':'Generated: ' + r.key.key);
+    closeModal('keyModal'); loadKeys();
+  } else toast(r && r.error || 'Failed','err');
 }
 
 let PEDIT_ID = null;
@@ -2713,7 +2836,7 @@ async function loadProducts(){
   if(!d.products.length){ tb.innerHTML = '<tr><td colspan="11" class="empty">No products</td></tr>'; return; }
   tb.innerHTML = d.products.map(p => '<tr>' +
     '<td>'+p.id+'</td><td><b>'+esc(p.name)+'</b></td>' +
-    '<td style="font-size:10px;max-width:150px">'+esc(p.endpoints||'all')+'</td>' +
+    '<td style="font-size:10px;max-width:140px">'+esc(p.endpoints||'all')+'</td>' +
     '<td>₹'+(p.price_1d||0)+'</td><td>₹'+(p.price_1w||0)+'</td><td>₹'+(p.price_1m||0)+'</td>' +
     '<td>₹'+(p.price_3m||0)+'</td><td>₹'+(p.price_lt||0)+'</td>' +
     '<td>'+(p.status==='active'?'<span class="badge b-active">ACTIVE</span>':'<span class="badge b-susp">'+esc(p.status)+'</span>')+'</td>' +
@@ -2727,8 +2850,7 @@ async function loadProducts(){
 }
 $('#productsBody').addEventListener('click', async e => {
   const btn = e.target.closest('button[data-act]'); if(!btn) return;
-  const act = btn.dataset.act;
-  const id = btn.dataset.id;
+  const act = btn.dataset.act; const id = btn.dataset.id;
   if(act === 'edit'){
     const d = await jget('/admin/api/products');
     const p = d.products.find(x => String(x.id) === id);
@@ -2835,7 +2957,8 @@ async function loadOrders(){
       '<td><b>'+esc(o.product_name)+'</b></td>' +
       '<td>'+esc(o.plan)+'</td>' +
       '<td><b>₹'+(o.amount||0).toFixed(2)+'</b></td>' +
-      '<td><span class="mono" style="font-size:10px">'+esc(o.api_key)+'</span></td>' +
+      '<td><span class="mono" style="font-size:10px">'+esc(o.api_key)+'</span> ' +
+        '<button class="btn ghost sm" onclick="copyText(\''+esc(o.api_key)+'\')">📋</button></td>' +
       '<td style="font-size:11px">'+exp+'</td>' +
       '<td style="font-size:11px">'+(o.created_at||'').slice(0,16).replace('T',' ')+'</td></tr>';
   }).join('');
@@ -2910,8 +3033,12 @@ async function renderDocs(){
   const base = location.origin;
   $('#docsList').innerHTML = d.tools.map(t => {
     const params = t.params.map(p => p + '=YOUR_' + p.toUpperCase()).join('&amp;');
-    return '<div style="padding:14px;border-radius:12px;background:rgba(2,8,16,.6);border:1px solid rgba(0,229,255,.1);margin-bottom:10px">' +
-      '<div style="font-size:13px;font-weight:700">'+esc(t.label)+'</div>' +
+    const url = base + '/api/' + t.id + '?key=YOUR_API_KEY&amp;' + params;
+    return '<div class="doc-item">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
+        '<div style="font-size:13px;font-weight:700">'+esc(t.label)+'</div>' +
+        '<button class="btn ghost sm" onclick="copyText(\'' + (base + '/api/' + t.id + '?key=YOUR_API_KEY&' + t.params.map(p => p + '=YOUR_' + p.toUpperCase()).join('&')) + '\')">📋 COPY URL</button>' +
+      '</div>' +
       '<div class="mono" style="margin-top:6px;color:#8ce8ff;font-size:11px;word-break:break-all">' +
       esc(base) + '/api/' + esc(t.id) + '?key=YOUR_API_KEY&amp;' + params +
       '</div></div>';
@@ -2927,7 +3054,7 @@ async function loadSettings(){
   $('#tgChannel').value = d.channel_id || '';
   $('#supportUser').value = d.support_username || '';
   $('#resellerPrice').value = d.reseller_price || 149;
-  $('#publicUrl').value = d.public_url || '';
+  $('#publicUrl').value = d.public_url || location.origin;
   $('#rpKeyId').value = d.razorpay_key_id || '';
   $('#rpKeySecret').placeholder = d.razorpay_key_secret_set ? '●●●●● (saved)' : 'secret';
   $('#maintToggle').checked = !!d.maintenance;
