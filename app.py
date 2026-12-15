@@ -1,6 +1,7 @@
 # ============================================================
-#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v10)
-#  Fixed Bot Admin Products · Mobile Web UI · Professional Menus
+#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v11)
+#  Pre-Priced 41 APIs · Custom Emojis · Full-Width Shop Buttons
+#  Fixed Razorpay · Bot Admin Panel · Mobile Web UI
 # ============================================================
 
 import os, sqlite3, secrets, requests, threading, time, re, base64, json
@@ -40,6 +41,50 @@ TELEGRAM_URL = f"https://t.me/{TELEGRAM_CONTACT}"
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", JSON_SORT_KEYS=False)
+
+# ----------------------------- PRICE TIERS ------------------------
+# (1d, 1w, 1m, 3m, lifetime)
+DEFAULT_PLAN_PRICES = {
+    "basic":   (10, 35,  90, 220,  650),
+    "phone":   (15, 50, 120, 300,  900),
+    "kyc":     (25, 80, 200, 500, 1500),
+    "vehicle": (20, 60, 150, 380, 1200),
+    "upi":     (18, 55, 135, 340, 1000),
+    "social":  (12, 40, 100, 250,  750),
+    "utility": ( 8, 25,  60, 150,  450),
+    "special": (10, 30,  80, 200,  600),
+}
+
+TOOL_TIER = {
+    "pk": "phone", "number": "basic", "name": "basic",
+    "aadhar": "kyc", "adharfamily": "kyc", "upi": "upi",
+    "numtoupi": "phone", "pan": "kyc", "vehicle": "vehicle",
+    "veh2num": "vehicle", "challan": "vehicle", "bomber": "special",
+    "adv": "basic", "paytm": "basic", "imei": "upi",
+    "calltracer": "basic", "ifsc": "utility", "pincode": "utility",
+    "ip": "utility", "ff": "social", "bgmi": "social",
+    "snap": "social", "email": "utility", "git": "social",
+    "insta": "social", "tg": "social", "tgidinfo": "social",
+    "numleak": "basic", "voter": "kyc", "num2pic": "phone",
+    "name2gstin": "kyc", "panadv": "kyc", "gstreturns": "kyc",
+    "gstin2pan": "kyc", "fastag": "vehicle", "rcpdf": "vehicle",
+    "num2veh": "phone", "rcchip": "vehicle", "veh2": "vehicle",
+    "pantogstin": "kyc", "music": "special",
+}
+
+TOOL_EMOJI = {
+    "pk": "📞", "number": "📱", "name": "🔍", "aadhar": "🪪",
+    "adharfamily": "👨‍👩‍👧‍👦", "upi": "💸", "numtoupi": "🔄", "pan": "💳",
+    "vehicle": "🚗", "veh2num": "🔢", "challan": "🚨", "bomber": "💣",
+    "adv": "🕵️", "paytm": "💙", "imei": "📲", "calltracer": "📡",
+    "ifsc": "🏦", "pincode": "📮", "ip": "🌐", "ff": "🔥",
+    "bgmi": "🎯", "snap": "👻", "email": "📧", "git": "🐙",
+    "insta": "📸", "tg": "✈️", "tgidinfo": "🆔", "numleak": "🕳️",
+    "voter": "🗳️", "num2pic": "🖼️", "name2gstin": "🧾", "panadv": "🛡️",
+    "gstreturns": "📊", "gstin2pan": "🔁", "fastag": "🛣️", "rcpdf": "📄",
+    "num2veh": "🚘", "rcchip": "🔩", "veh2": "🏎️", "pantogstin": "📑",
+    "music": "🎵",
+}
 
 # ----------------------------- TOOLS ------------------------------
 TOOLS = [
@@ -85,10 +130,13 @@ TOOLS = [
     {"id": "pantogstin",  "label": "PAN → GSTIN",         "params": ["pan"],             "path": "pantogstin"},
     {"id": "music",       "label": "Music Downloader",    "params": ["song"],            "path": "__MUSIC__"},
 ]
+for _t in TOOLS:
+    _t["emoji"] = TOOL_EMOJI.get(_t["id"], "📦")
+
 TOOL_MAP = {t["id"]: t for t in TOOLS}
 TOTAL_TOOLS = len(TOOLS)
 
-# ----------------------------- DB --------------------------------
+# ----------------------------- DB HELPERS ------------------------
 def _conn():
     c = sqlite3.connect(DB_PATH, timeout=30)
     c.row_factory = sqlite3.Row
@@ -186,33 +234,58 @@ def is_admin_user(tg_id):
     return bool(a) and str(tg_id) == a
 
 def _public_base():
-    """Safe public base URL that works BOTH inside Flask request and Telegram bot thread."""
     saved = get_public_url().strip().rstrip("/")
-    if saved:
-        return saved
+    if saved: return saved
     if has_request_context():
-        try:
-            return request.host_url.rstrip("/")
-        except Exception:
-            pass
+        try: return request.host_url.rstrip("/")
+        except Exception: pass
     env_url = (os.environ.get("PUBLIC_BASE_URL")
                or os.environ.get("RAILWAY_PUBLIC_DOMAIN")
                or os.environ.get("RENDER_EXTERNAL_URL")
                or "").strip().rstrip("/")
     if env_url:
-        if not env_url.startswith("http"):
-            env_url = "https://" + env_url
+        if not env_url.startswith("http"): env_url = "https://" + env_url
         return env_url
     return "https://asgard-x5.up.railway.app"
 
-# ----------------------------- DB INIT ----------------------------
+def _tool_emoji_from_endpoint(endpoints_str):
+    ends = (endpoints_str or "").strip().split(",")
+    first = ends[0].strip() if ends else ""
+    return TOOL_EMOJI.get(first, "📦")
+
+# ----------------------------- SEED & PRICES ---------------------
+def apply_default_prices(force=False):
+    """Apply default price list to all products by endpoint tier."""
+    products = db_fetch("SELECT * FROM api_products")
+    updated = 0
+    for p in products:
+        eid = (p.get("endpoints") or "").strip().split(",")[0].strip()
+        tier = TOOL_TIER.get(eid)
+        if not tier: continue
+        # If force=False, only fill if all prices are 0
+        if not force and any(float(p.get(k) or 0) > 0 for k in ("price_1d","price_1w","price_1m","price_3m","price_lt")):
+            continue
+        p1d, p1w, p1m, p3m, plt = DEFAULT_PLAN_PRICES[tier]
+        db_write("UPDATE api_products SET price_1d=?, price_1w=?, price_1m=?, price_3m=?, price_lt=? WHERE id=?",
+                 (p1d, p1w, p1m, p3m, plt, p["id"]))
+        updated += 1
+    return updated
+
 def seed_products():
     for t in TOOLS:
         existing = db_one("SELECT id FROM api_products WHERE endpoints = ?", (t["id"],))
         if not existing:
             params_txt = ", ".join(t["params"])
-            db_write("INSERT INTO api_products(name,description,endpoints,price_1d,price_1w,price_1m,price_3m,price_lt,status,maintenance,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                     (t["label"], f"🔗 Params: {params_txt}", t["id"], 0, 0, 0, 0, 0, "active", 0, iso(now_utc())))
+            tier = TOOL_TIER.get(t["id"], "basic")
+            p1d, p1w, p1m, p3m, plt = DEFAULT_PLAN_PRICES[tier]
+            emo = t.get("emoji", "📦")
+            db_write(
+                "INSERT INTO api_products(name,description,endpoints,price_1d,price_1w,price_1m,price_3m,price_lt,status,maintenance,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (f"{t['label']}", f"{emo} 🔗 Params: {params_txt}", t["id"],
+                 p1d, p1w, p1m, p3m, plt, "active", 0, iso(now_utc()))
+            )
+    # Fill any zero-priced products automatically
+    apply_default_prices(force=False)
 
 def init_db():
     c = _conn()
@@ -527,48 +600,48 @@ def format_endpoints_html(product):
     return "\n".join(f"🔗 <code>{u}</code>" for u in urls)
 
 # ============================================================
-#              PROFESSIONAL MENUS & KEYBOARDS
+#              PROFESSIONAL FULL-WIDTH MENUS
 # ============================================================
 def main_menu_kb(tg_id=None):
     kb = [
-        [{"text": "🛍️ API SHOP", "callback_data": "shop"}, {"text": "👤 MY PROFILE", "callback_data": "profile"}],
-        [{"text": "📦 MY ORDERS", "callback_data": "orders"}, {"text": "💰 MY WALLET", "callback_data": "wallet"}],
-        [{"text": "💳 ADD FUND", "callback_data": "addfund"}, {"text": "📖 HOW TO BUY", "callback_data": "howto"}],
-        [{"text": "🎬 TUTORIALS", "callback_data": "tutorial"}, {"text": "🆘 SUPPORT", "callback_data": "support"}],
-        [{"text": "💼 RESELLER PROGRAM (50% OFF)", "callback_data": "reseller"}],
+        [{"text": "🛍️ API SHOP", "callback_data": "shop"}],
+        [{"text": "👤 MY PROFILE", "callback_data": "profile"}, {"text": "📦 MY ORDERS", "callback_data": "orders"}],
+        [{"text": "💰 MY WALLET", "callback_data": "wallet"}, {"text": "💳 ADD FUND", "callback_data": "addfund"}],
+        [{"text": "📖 HOW TO PURCHASE", "callback_data": "howto"}, {"text": "🎬 PURCHASE TUTORIAL", "callback_data": "tutorial"}],
+        [{"text": "🆘 HELP & SUPPORT", "callback_data": "support"}],
+        [{"text": "💼 BECOME A RESELLER (50% OFF)", "callback_data": "reseller"}],
     ]
     if tg_id and is_admin_user(tg_id):
         kb.append([{"text": "🔐 ADMIN CONTROL PANEL", "callback_data": "adm_menu"}])
     return {"inline_keyboard": kb}
 
 def back_kb(target="menu"):
-    return {"inline_keyboard": [[{"text": "🏠 BACK TO MAIN MENU", "callback_data": target}]]}
+    return {"inline_keyboard": [[{"text": "🔙 BACK TO MAIN MENU", "callback_data": target}]]}
 
 def shop_kb():
-    """Professional 2-column grid for all APIs."""
+    """Full-width single-row buttons (1 API per row) with custom emoji + starting price."""
     products = db_fetch("SELECT * FROM api_products WHERE status='active' ORDER BY id")
     kb = []
     if not products:
         kb.append([{"text": "⚠️ No APIs available", "callback_data": "menu"}])
     else:
-        row = []
-        for idx, p in enumerate(products, 1):
+        for p in products:
+            emo = _tool_emoji_from_endpoint(p.get("endpoints"))
             maint = p.get("maintenance", 0)
-            icon = "🔧" if maint else "📡"
-            name = p["name"]
-            # Strip emoji/arrows if too long for neat grid
-            clean = name.replace("→", "›")
-            short = clean if len(clean) <= 16 else clean[:15] + "…"
-            row.append({"text": f"{icon} {short}", "callback_data": f"product_{p['id']}"})
-            if len(row) == 2:
-                kb.append(row); row = []
-        if row: kb.append(row)
-    kb.append([{"text": "🏠 MAIN MENU", "callback_data": "menu"}])
+            prices = [float(p.get(k) or 0) for k in ("price_1d","price_1w","price_1m","price_3m","price_lt")]
+            nz = [x for x in prices if x > 0]
+            min_price = f" — ₹{min(nz):.0f}+" if nz else ""
+            lock = " 🔧 MAINTENANCE" if maint else ""
+            label = f"{emo} {p['name']}{lock}{min_price}"
+            kb.append([{"text": label, "callback_data": f"product_{p['id']}"}])
+    kb.append([{"text": "🔙 BACK TO MAIN MENU", "callback_data": "menu"}])
     return {"inline_keyboard": kb}
 
 def product_kb(pid):
+    """Full-width single-row plan buttons matching screenshot style."""
     p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
     if not p: return back_kb("shop")
+    emo = _tool_emoji_from_endpoint(p.get("endpoints"))
     if p.get("maintenance"):
         return {"inline_keyboard": [
             [{"text": "🔧 API UNDER MAINTENANCE", "callback_data": "noop"}],
@@ -576,30 +649,32 @@ def product_kb(pid):
             [{"text": "🏠 MAIN MENU", "callback_data": "menu"}]
         ]}
     kb = []
-    plans = [("1d", "📅 1 DAY", "price_1d"), ("1w", "🗓 1 WEEK", "price_1w"),
-             ("1m", "📆 1 MONTH", "price_1m"), ("3m", "🗓 3 MONTHS", "price_3m"),
-             ("lt", "♾ LIFETIME", "price_lt")]
-    row = []
+    plans = [
+        ("1d", f"{emo} 🔑 1 DAY", "price_1d"),
+        ("1w", f"{emo} 🔑 1 WEEK", "price_1w"),
+        ("1m", f"{emo} 🔑 1 MONTH", "price_1m"),
+        ("3m", f"{emo} 🔑 3 MONTHS", "price_3m"),
+        ("lt", f"{emo} ♾ LIFETIME", "price_lt"),
+    ]
     for key, label, col in plans:
-        price = p.get(col) or 0
+        price = float(p.get(col) or 0)
         if price > 0:
-            row.append({"text": f"{label} · ₹{price:.0f}", "callback_data": f"buy_{pid}_{key}"})
-            if len(row) == 2:
-                kb.append(row); row = []
-    if row: kb.append(row)
+            kb.append([{"text": f"{label} — ₹{price:.0f}", "callback_data": f"buy_{pid}_{key}"}])
     if not kb:
         kb.append([{"text": "⚠️ PRICING NOT SET", "callback_data": "noop"}])
+    kb.append([{"text": "⭐ UPGRADE TO RESELLER — ₹149", "callback_data": "reseller"}])
     kb.append([{"text": "🔙 BACK TO API SHOP", "callback_data": "shop"}])
     kb.append([{"text": "🏠 MAIN MENU", "callback_data": "menu"}])
     return {"inline_keyboard": kb}
 
 def admin_menu_kb():
     return {"inline_keyboard": [
-        [{"text": "📊 STATISTICS", "callback_data": "adm_stats"}, {"text": "👥 USERS", "callback_data": "adm_users"}],
-        [{"text": "📦 ALL PRODUCTS (41)", "callback_data": "adm_products"}, {"text": "💼 RESELLERS", "callback_data": "adm_resellers"}],
-        [{"text": "💰 WALLET HELP", "callback_data": "adm_wallet"}, {"text": "📢 BROADCAST", "callback_data": "adm_broadcast"}],
-        [{"text": "🎬 TUTORIALS", "callback_data": "adm_tutorials"}, {"text": "⚙️ SETTINGS", "callback_data": "adm_settings"}],
-        [{"text": "🔧 GLOBAL MAINTENANCE", "callback_data": "adm_maint"}],
+        [{"text": "📊 STATISTICS", "callback_data": "adm_stats"}],
+        [{"text": "📦 ALL PRODUCTS (41)", "callback_data": "adm_products"}],
+        [{"text": "⚡ APPLY ALL DEFAULT PRICES (1 CLICK)", "callback_data": "adm_apply_prices"}],
+        [{"text": "👥 USERS", "callback_data": "adm_users"}, {"text": "💼 RESELLERS", "callback_data": "adm_resellers"}],
+        [{"text": "📢 BROADCAST", "callback_data": "adm_broadcast"}, {"text": "🎬 TUTORIALS", "callback_data": "adm_tutorials"}],
+        [{"text": "⚙️ SETTINGS", "callback_data": "adm_settings"}, {"text": "🔧 GLOBAL MAINTENANCE", "callback_data": "adm_maint"}],
         [{"text": "❌ CLOSE PANEL", "callback_data": "adm_close"}],
     ]}
 
@@ -610,7 +685,7 @@ WELCOME_TEXT = (
     "🏛️ <b>SHAYAN_EXPLORER · API MARKETPLACE</b>\n"
     "━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
     "⚡ <b>Premium OSINT API Store</b>\n"
-    f"📡 <b>{TOTAL_TOOLS}+ Premium APIs Available</b>\n"
+    f"📡 <b>{TOTAL_TOOLS} Premium APIs Available</b>\n"
     "🔑 <b>Instant Key Delivery</b>\n"
     "💳 <b>UPI / QR Instant Wallet Top-up</b>\n"
     "💼 <b>Reseller Program — 50% OFF</b>\n\n"
@@ -705,7 +780,8 @@ def show_wallet(chat_id, message_id, tg_id):
         f"   ❌ Failed: {failed_cnt}"
     )
     _tg_edit(chat_id, message_id, text, {"inline_keyboard": [
-        [{"text": "💳 ADD FUND", "callback_data": "addfund"}, {"text": "📜 HISTORY", "callback_data": "wallet_history"}],
+        [{"text": "💳 ADD FUND", "callback_data": "addfund"}],
+        [{"text": "📜 WALLET HISTORY", "callback_data": "wallet_history"}],
         [{"text": "🏠 MAIN MENU", "callback_data": "menu"}]
     ]})
 
@@ -782,7 +858,7 @@ def show_reseller(chat_id, message_id, tg_id):
             f"💡 Fee is deducted from your wallet balance."
         )
         kb = {"inline_keyboard": [
-            [{"text": f"💳 PAY ₹{price:.0f} & APPLY", "callback_data": "reseller_apply"}],
+            [{"text": f"⭐ UPGRADE TO RESELLER — ₹{price:.0f}", "callback_data": "reseller_apply"}],
             [{"text": "🏠 MAIN MENU", "callback_data": "menu"}]
         ]}
     _tg_edit(chat_id, message_id, text, kb)
@@ -1132,8 +1208,8 @@ def show_admin_user(chat_id, message_id, uid):
         f"📅 <b>Joined:</b> {u['created_at'][:10]}"
     )
     kb = [
-        [{"text": "➕ ADD FUND", "callback_data": f"adm_user_addfund_{uid}"},
-         {"text": "➖ REMOVE FUND", "callback_data": f"adm_user_rmfund_{uid}"}],
+        [{"text": "➕ ADD FUND", "callback_data": f"adm_user_addfund_{uid}"}],
+        [{"text": "➖ REMOVE FUND", "callback_data": f"adm_user_rmfund_{uid}"}],
         [{"text": "« USERS", "callback_data": "adm_users"}],
         [{"text": "🔐 ADMIN MENU", "callback_data": "adm_menu"}]
     ]
@@ -1164,17 +1240,12 @@ def show_admin_products(chat_id, message_id):
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"👇 <b>Select any API below to edit prices / maintenance:</b>"
     )
-    # 2-column clean grid, all products included
     kb = []
-    row = []
     for p in products:
+        emo = _tool_emoji_from_endpoint(p.get("endpoints"))
         icon = "🔧" if p.get("maintenance") else ("🟢" if p["status"] == "active" else "🔴")
-        clean = p["name"].replace("→", "›")
-        short = clean if len(clean) <= 16 else clean[:15] + "…"
-        row.append({"text": f"{icon} {short}", "callback_data": f"adm_prod_{p['id']}"})
-        if len(row) == 2:
-            kb.append(row); row = []
-    if row: kb.append(row)
+        kb.append([{"text": f"{icon} {emo} {p['name']}", "callback_data": f"adm_prod_{p['id']}"}])
+    kb.append([{"text": "⚡ APPLY ALL DEFAULT PRICES", "callback_data": "adm_apply_prices"}])
     kb.append([{"text": "🔐 ADMIN MENU", "callback_data": "adm_menu"}])
     _tg_edit(chat_id, message_id, text, {"inline_keyboard": kb})
 
@@ -1184,8 +1255,9 @@ def show_admin_product(chat_id, message_id, pid):
         _tg_edit(chat_id, message_id, "❌ Product not found", back_kb("adm_products")); return
     ep = format_endpoints_html(p)
     maint = "🔧 ON" if p.get("maintenance") else "🟢 OFF"
+    emo = _tool_emoji_from_endpoint(p.get("endpoints"))
     text = (
-        f"📦 <b>{p['name']}</b>\n"
+        f"{emo} <b>{p['name']}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"🆔 <b>ID:</b> {p['id']}\n"
         f"📝 <b>Description:</b> {p.get('description') or 'N/A'}\n"
@@ -1202,8 +1274,8 @@ def show_admin_product(chat_id, message_id, pid):
     )
     kb = [
         [{"text": "🔧 TOGGLE MAINTENANCE", "callback_data": f"adm_prod_maint_{pid}"}],
-        [{"text": "💲 EDIT PRICES", "callback_data": f"adm_prod_price_{pid}"},
-         {"text": "🔄 TOGGLE ACTIVE", "callback_data": f"adm_prod_status_{pid}"}],
+        [{"text": "💲 EDIT PRICES", "callback_data": f"adm_prod_price_{pid}"}],
+        [{"text": "🔄 TOGGLE ACTIVE", "callback_data": f"adm_prod_status_{pid}"}],
         [{"text": "🗑 DELETE PRODUCT", "callback_data": f"adm_prod_del_{pid}"}],
         [{"text": "« ALL PRODUCTS", "callback_data": "adm_products"}],
         [{"text": "🔐 ADMIN MENU", "callback_data": "adm_menu"}]
@@ -1234,8 +1306,8 @@ def prompt_product_price(chat_id, message_id, tg_id, pid):
              "💲 <b>EDIT PRODUCT PRICES</b>\n"
              "━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
              "📝 <b>Send prices</b> in format:\n"
-             "<code>1d=10 1w=50 1m=100 3m=250 lt=500</code>\n\n"
-             "💡 Example: <code>1m=99 3m=249 lt=999</code>\n"
+             "<code>1d=15 1w=50 1m=120 3m=300 lt=900</code>\n\n"
+             "💡 Example: <code>1w=50 1m=120 3m=300 lt=900</code>\n"
              "🎯 Use <code>0</code> to hide a plan.",
              {"inline_keyboard": [[{"text": "❌ CANCEL", "callback_data": f"adm_prod_{pid}"}]]})
 
@@ -1256,7 +1328,7 @@ def _process_product_price(chat_id, pid, text):
         elif k in ("3m", "3months"): updates["price_3m"] = v
         elif k in ("lt", "lifetime"): updates["price_lt"] = v
     if not updates:
-        _tg_send(chat_id, "❌ Invalid format. Send like <code>1d=10 1w=50 1m=100</code>"); return
+        _tg_send(chat_id, "❌ Invalid format. Send like <code>1w=50 1m=120 3m=300 lt=900</code>"); return
     sets = ", ".join(f"{k}=?" for k in updates)
     db_write(f"UPDATE api_products SET {sets} WHERE id=?", tuple(updates.values()) + (pid,))
     _tg_send(chat_id, "✅ <b>Prices updated!</b>\n\n" + "\n".join(f"   {k}: ₹{v:.0f}" for k, v in updates.items()))
@@ -1270,10 +1342,8 @@ def show_admin_resellers(chat_id, message_id):
     kb = []
     for u in rows:
         lines.append(f"\n👤 @{u['username'] or 'N/A'} · 🆔 <code>{u['tg_id']}</code>")
-        kb.append([
-            {"text": f"✅ APPROVE @{u['username'] or u['tg_id']}", "callback_data": f"adm_res_approve_{u['tg_id']}"},
-            {"text": f"❌ REJECT", "callback_data": f"adm_res_reject_{u['tg_id']}"}
-        ])
+        kb.append([{"text": f"✅ APPROVE @{u['username'] or u['tg_id']}", "callback_data": f"adm_res_approve_{u['tg_id']}"}])
+        kb.append([{"text": f"❌ REJECT @{u['username'] or u['tg_id']}", "callback_data": f"adm_res_reject_{u['tg_id']}"}])
     kb.append([{"text": "🔐 ADMIN MENU", "callback_data": "adm_menu"}])
     _tg_edit(chat_id, message_id, "\n".join(lines), {"inline_keyboard": kb})
 
@@ -1386,7 +1456,7 @@ def tg_handle_update(update):
         elif data == "shop":
             _tg_answer_cb(cb["id"])
             _tg_edit(chat_id, message_id,
-                     f"🛍️ <b>API SHOP</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📡 <b>{TOTAL_TOOLS} APIs Available</b>\n👇 Select an API:",
+                     f"🛍️ <b>API SHOP</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📡 <b>{TOTAL_TOOLS} APIs Available — Pre-Priced</b>\n👇 Select an API:",
                      shop_kb())
         elif data == "profile":
             _tg_answer_cb(cb["id"]); show_profile(chat_id, message_id, tg_id)
@@ -1432,9 +1502,10 @@ def tg_handle_update(update):
             pid = int(data.split("_")[1])
             p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
             if not p: _tg_edit(chat_id, message_id, "Product not found", back_kb("shop")); return
+            emo = _tool_emoji_from_endpoint(p.get("endpoints"))
             if p.get("maintenance"):
                 _tg_edit(chat_id, message_id,
-                         f"🔧 <b>{p['name']}</b>\n"
+                         f"🔧 <b>{emo} {p['name']}</b>\n"
                          f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                          f"⚠️ This API is currently <b>under maintenance</b>.\n\n"
                          f"Please try again later.",
@@ -1442,12 +1513,12 @@ def tg_handle_update(update):
             ep = format_endpoints_html(p)
             desc = p.get("description") or "No description"
             text = (
-                f"📦 <b>{p['name']}</b>\n"
+                f"{emo} <b>{p['name']}</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                 f"📝 {desc}\n\n"
                 f"🔗 <b>Full Endpoint:</b>\n{ep}\n\n"
                 f"📊 <b>Limit:</b> 5000 requests\n\n"
-                f"💡 <b>Select a plan:</b>"
+                f"👇 <b>Choose a plan:</b>"
             )
             _tg_edit(chat_id, message_id, text, product_kb(pid))
         elif data.startswith("buy_"):
@@ -1462,6 +1533,15 @@ def tg_handle_update(update):
             _tg_answer_cb(cb["id"]); show_admin_users(chat_id, message_id)
         elif data == "adm_products":
             _tg_answer_cb(cb["id"]); show_admin_products(chat_id, message_id)
+        elif data == "adm_apply_prices":
+            _tg_answer_cb(cb["id"], "Applying...")
+            n = apply_default_prices(force=True)
+            _tg_send(chat_id,
+                     f"✅ <b>DEFAULT PRICES APPLIED</b>\n"
+                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+                     f"📦 Updated: <b>{n}</b> APIs\n\n"
+                     f"💵 1D · 1W · 1M · 3M · Lifetime set for all tiers.",
+                     admin_menu_kb())
         elif data == "adm_resellers":
             _tg_answer_cb(cb["id"]); show_admin_resellers(chat_id, message_id)
         elif data == "adm_wallet":
@@ -1569,7 +1649,7 @@ def tg_handle_update(update):
         caption = msg.get("caption") or "Purchase Tutorial"
         db_write("INSERT INTO tutorials(title,file_id,file_type,created_at) VALUES (?,?,?,?)",
                  (caption[:80], file_id, "video", iso(now_utc())))
-        _tg_send(chat_id, "✅ <b>Tutorial video saved!</b>\n\n💡 Users can now see it in 🎬 TUTORIALS.")
+        _tg_send(chat_id, "✅ <b>Tutorial video saved!</b>\n\n💡 Users can now see it in 🎬 PURCHASE TUTORIAL.")
         return
 
     # State machine handlers
@@ -1948,7 +2028,16 @@ def api_logs():
 @app.route("/admin/api/products", methods=["GET"])
 @admin_required
 def api_products_list():
-    return jsonify(ok=True, products=db_fetch("SELECT * FROM api_products ORDER BY id"))
+    products = db_fetch("SELECT * FROM api_products ORDER BY id")
+    for p in products:
+        p["emoji"] = _tool_emoji_from_endpoint(p.get("endpoints"))
+    return jsonify(ok=True, products=products)
+
+@app.route("/admin/api/products/apply-default-prices", methods=["POST"])
+@admin_required
+def api_products_apply_default_prices():
+    n = apply_default_prices(force=True)
+    return jsonify(ok=True, updated=n)
 
 @app.route("/admin/api/products", methods=["POST"])
 @admin_required
@@ -2206,7 +2295,7 @@ def api_save_public_url():
     return jsonify(ok=True)
 
 # ============================================================
-#              LOGIN HTML + DASHBOARD HTML (Mobile Fixed)
+#              LOGIN HTML + DASHBOARD HTML
 # ============================================================
 LOGIN_HTML = r"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2498,6 +2587,7 @@ tr:hover td{background:rgba(0,229,255,.04)}
       <section class="view" id="view-products">
         <div class="panel" style="margin-top:0">
           <div class="panel-head"><h2>API PRODUCTS</h2><div class="spacer"></div>
+            <button class="btn amber" onclick="applyDefaultPrices(this)">⚡ APPLY ALL PRICES</button>
             <button class="btn" onclick="openProductModal()">+ ADD PRODUCT</button></div>
           <div class="tbl-wrap"><table>
             <thead><tr><th>ID</th><th>Name</th><th>Endpoints</th><th>1D</th><th>1W</th><th>1M</th><th>3M</th><th>LT</th><th>Status</th><th>Maint</th><th>Actions</th></tr></thead>
@@ -2876,7 +2966,7 @@ async function openKeyModal(k){
   const sel = k ? (k.tools||'all').split(',') : ['all'];
   const all = sel.includes('all') || sel.length >= allTools.length;
   $('#toolGrid').innerHTML = allTools.map(t =>
-    '<label class="tool-item"><input type="checkbox" class="toolChk" value="'+esc(t.id)+'"'+((all||sel.includes(t.id))?' checked':'')+'><span>'+esc(t.label)+'</span></label>'
+    '<label class="tool-item"><input type="checkbox" class="toolChk" value="'+esc(t.id)+'"'+((all||sel.includes(t.id))?' checked':'')+'><span>'+esc((t.emoji||'📦')+' '+t.label)+'</span></label>'
   ).join('');
   updateSelAllBtn();
   $('#keyModal').classList.add('show'); document.body.style.overflow = 'hidden';
@@ -2908,7 +2998,7 @@ async function loadProducts(){
   const tb = $('#productsBody');
   if(!d.products.length){ tb.innerHTML = '<tr><td colspan="11" class="empty">No products</td></tr>'; return; }
   tb.innerHTML = d.products.map(p => '<tr>' +
-    '<td>'+p.id+'</td><td><b>'+esc(p.name)+'</b></td>' +
+    '<td>'+p.id+'</td><td><b>'+esc((p.emoji||'📦')+' '+p.name)+'</b></td>' +
     '<td style="font-size:10px">'+esc(p.endpoints||'all')+'</td>' +
     '<td>₹'+(p.price_1d||0)+'</td><td>₹'+(p.price_1w||0)+'</td><td>₹'+(p.price_1m||0)+'</td>' +
     '<td>₹'+(p.price_3m||0)+'</td><td>₹'+(p.price_lt||0)+'</td>' +
@@ -2920,6 +3010,12 @@ async function loadProducts(){
       '<button class="btn green sm" data-act="toggle" data-id="'+p.id+'">TOGGLE</button>' +
       '<button class="btn red sm" data-act="del" data-id="'+p.id+'">DEL</button>' +
     '</div></td></tr>').join('');
+}
+async function applyDefaultPrices(btn){
+  if(!confirm('Set default prices (1D/1W/1M/3M/LT) for ALL 41 APIs?')) return;
+  const r = await jsend('/admin/api/products/apply-default-prices', 'POST', {}, btn);
+  if(r && r.ok){ toast('✅ Updated ' + r.updated + ' APIs'); loadProducts(); }
+  else toast('Failed','err');
 }
 $('#productsBody').addEventListener('click', async e => {
   const btn = e.target.closest('button[data-act]'); if(!btn) return;
@@ -3109,7 +3205,7 @@ async function renderDocs(){
     const url = base + '/api/' + t.id + '?key=YOUR_API_KEY&' + params;
     return '<div class="doc-item">' +
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-        '<div style="font-size:12.5px;font-weight:700">'+esc(t.label)+'</div>' +
+        '<div style="font-size:12.5px;font-weight:700">'+esc((t.emoji||'📦')+' '+t.label)+'</div>' +
         '<button class="btn ghost sm" onclick="copyText(\''+esc(url)+'\')">📋 COPY URL</button>' +
       '</div>' +
       '<div class="mono" style="margin-top:6px;color:#8ce8ff;font-size:10.5px;word-break:break-all">' +
