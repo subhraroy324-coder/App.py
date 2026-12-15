@@ -1,7 +1,6 @@
 # ============================================================
-#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v11)
-#  Pre-Priced 41 APIs · Custom Emojis · Full-Width Shop Buttons
-#  Fixed Razorpay · Bot Admin Panel · Mobile Web UI
+#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v12)
+#  Auto-Reseller 30d (50% OFF shown in Shop) · Remove Reseller
 # ============================================================
 
 import os, sqlite3, secrets, requests, threading, time, re, base64, json
@@ -43,7 +42,6 @@ app.secret_key = SECRET_KEY
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", JSON_SORT_KEYS=False)
 
 # ----------------------------- PRICE TIERS ------------------------
-# (1d, 1w, 1m, 3m, lifetime)
 DEFAULT_PLAN_PRICES = {
     "basic":   (10, 35,  90, 220,  650),
     "phone":   (15, 50, 120, 300,  900),
@@ -253,16 +251,34 @@ def _tool_emoji_from_endpoint(endpoints_str):
     first = ends[0].strip() if ends else ""
     return TOOL_EMOJI.get(first, "📦")
 
+def is_active_reseller(user):
+    """True ONLY if approved AND reseller_expires_at is in the future."""
+    if not user: return False
+    if user.get("reseller_status") != "approved": return False
+    exp = parse_iso(user.get("reseller_expires_at"))
+    if not exp: return False
+    return now_utc() < exp
+
+def refresh_user_reseller_status(user):
+    """If reseller_status is approved but expired, treat as none/expired."""
+    if not user: return user
+    if user.get("reseller_status") == "approved":
+        exp = parse_iso(user.get("reseller_expires_at"))
+        if exp and now_utc() >= exp:
+            db_write("UPDATE users SET reseller_status='none', reseller_expires_at=NULL WHERE tg_id=?",
+                     (user["tg_id"],))
+            user["reseller_status"] = "none"
+            user["reseller_expires_at"] = None
+    return user
+
 # ----------------------------- SEED & PRICES ---------------------
 def apply_default_prices(force=False):
-    """Apply default price list to all products by endpoint tier."""
     products = db_fetch("SELECT * FROM api_products")
     updated = 0
     for p in products:
         eid = (p.get("endpoints") or "").strip().split(",")[0].strip()
         tier = TOOL_TIER.get(eid)
         if not tier: continue
-        # If force=False, only fill if all prices are 0
         if not force and any(float(p.get(k) or 0) > 0 for k in ("price_1d","price_1w","price_1m","price_3m","price_lt")):
             continue
         p1d, p1w, p1m, p3m, plt = DEFAULT_PLAN_PRICES[tier]
@@ -284,7 +300,6 @@ def seed_products():
                 (f"{t['label']}", f"{emo} 🔗 Params: {params_txt}", t["id"],
                  p1d, p1w, p1m, p3m, plt, "active", 0, iso(now_utc()))
             )
-    # Fill any zero-priced products automatically
     apply_default_prices(force=False)
 
 def init_db():
@@ -315,6 +330,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER UNIQUE NOT NULL,
             username TEXT DEFAULT '', first_name TEXT DEFAULT '',
             wallet REAL DEFAULT 0, reseller_status TEXT DEFAULT 'none',
+            reseller_expires_at TEXT,
             created_at TEXT NOT NULL, last_active TEXT
         );
         CREATE TABLE IF NOT EXISTS wallet_txns(
@@ -347,6 +363,8 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_orders_tg ON orders(tg_id);
         """)
         try: c.execute("ALTER TABLE api_products ADD COLUMN maintenance INTEGER DEFAULT 0")
+        except sqlite3.OperationalError: pass
+        try: c.execute("ALTER TABLE users ADD COLUMN reseller_expires_at TEXT")
         except sqlite3.OperationalError: pass
         c.commit()
     finally:
@@ -559,6 +577,7 @@ def ensure_user(tg_id, username="", first_name=""):
     else:
         db_write("UPDATE users SET username=?, first_name=?, last_active=? WHERE tg_id=?",
                  (username or row["username"], first_name or row["first_name"], iso(now_utc()), tg_id))
+        row = refresh_user_reseller_status(row)
     return row
 
 def notify_channel(tg_id, username, product_name, amount, wallet_balance, api_key):
@@ -603,14 +622,20 @@ def format_endpoints_html(product):
 #              PROFESSIONAL FULL-WIDTH MENUS
 # ============================================================
 def main_menu_kb(tg_id=None):
+    user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,)) if tg_id else None
+    is_res = is_active_reseller(user)
+
     kb = [
         [{"text": "🛍️ API SHOP", "callback_data": "shop"}],
         [{"text": "👤 MY PROFILE", "callback_data": "profile"}, {"text": "📦 MY ORDERS", "callback_data": "orders"}],
         [{"text": "💰 MY WALLET", "callback_data": "wallet"}, {"text": "💳 ADD FUND", "callback_data": "addfund"}],
         [{"text": "📖 HOW TO PURCHASE", "callback_data": "howto"}, {"text": "🎬 PURCHASE TUTORIAL", "callback_data": "tutorial"}],
         [{"text": "🆘 HELP & SUPPORT", "callback_data": "support"}],
-        [{"text": "💼 BECOME A RESELLER (50% OFF)", "callback_data": "reseller"}],
     ]
+    # Show Become a Reseller ONLY if not currently active reseller (expired users will see it again!)
+    if not is_res:
+        kb.append([{"text": "💼 BECOME A RESELLER (50% OFF)", "callback_data": "reseller"}])
+
     if tg_id and is_admin_user(tg_id):
         kb.append([{"text": "🔐 ADMIN CONTROL PANEL", "callback_data": "adm_menu"}])
     return {"inline_keyboard": kb}
@@ -618,8 +643,11 @@ def main_menu_kb(tg_id=None):
 def back_kb(target="menu"):
     return {"inline_keyboard": [[{"text": "🔙 BACK TO MAIN MENU", "callback_data": target}]]}
 
-def shop_kb():
-    """Full-width single-row buttons (1 API per row) with custom emoji + starting price."""
+def shop_kb(tg_id=None):
+    """Full-width single-row buttons with custom emoji + reseller 50% price shown directly."""
+    user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,)) if tg_id else None
+    is_res = is_active_reseller(user)
+
     products = db_fetch("SELECT * FROM api_products WHERE status='active' ORDER BY id")
     kb = []
     if not products:
@@ -630,17 +658,26 @@ def shop_kb():
             maint = p.get("maintenance", 0)
             prices = [float(p.get(k) or 0) for k in ("price_1d","price_1w","price_1m","price_3m","price_lt")]
             nz = [x for x in prices if x > 0]
-            min_price = f" — ₹{min(nz):.0f}+" if nz else ""
-            lock = " 🔧 MAINTENANCE" if maint else ""
+            if nz:
+                min_p = min(nz)
+                if is_res:
+                    min_p = min_p * 0.5
+                min_price = f" — ₹{min_p:.0f}+" if min_p > 0 else ""
+            else:
+                min_price = ""
+            lock = " 🔧 MAINT" if maint else ""
+            tag = " 🎉50%OFF" if is_res else ""
             label = f"{emo} {p['name']}{lock}{min_price}"
             kb.append([{"text": label, "callback_data": f"product_{p['id']}"}])
     kb.append([{"text": "🔙 BACK TO MAIN MENU", "callback_data": "menu"}])
     return {"inline_keyboard": kb}
 
-def product_kb(pid):
-    """Full-width single-row plan buttons matching screenshot style."""
+def product_kb(pid, tg_id=None):
+    """Full-width single-row plan buttons showing reseller 50% price if active."""
     p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
     if not p: return back_kb("shop")
+    user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,)) if tg_id else None
+    is_res = is_active_reseller(user)
     emo = _tool_emoji_from_endpoint(p.get("endpoints"))
     if p.get("maintenance"):
         return {"inline_keyboard": [
@@ -659,10 +696,14 @@ def product_kb(pid):
     for key, label, col in plans:
         price = float(p.get(col) or 0)
         if price > 0:
-            kb.append([{"text": f"{label} — ₹{price:.0f}", "callback_data": f"buy_{pid}_{key}"}])
+            show_price = price * 0.5 if is_res else price
+            kb.append([{"text": f"{label} — ₹{show_price:.0f}", "callback_data": f"buy_{pid}_{key}"}])
     if not kb:
         kb.append([{"text": "⚠️ PRICING NOT SET", "callback_data": "noop"}])
-    kb.append([{"text": "⭐ UPGRADE TO RESELLER — ₹149", "callback_data": "reseller"}])
+    # Hide upgrade button when already active reseller!
+    if not is_res:
+        price_rs = float(get_setting("reseller_price", "149"))
+        kb.append([{"text": f"⭐ UPGRADE TO RESELLER — ₹{price_rs:.0f}", "callback_data": "reseller"}])
     kb.append([{"text": "🔙 BACK TO API SHOP", "callback_data": "shop"}])
     kb.append([{"text": "🏠 MAIN MENU", "callback_data": "menu"}])
     return {"inline_keyboard": kb}
@@ -710,11 +751,16 @@ HOWTO_TEXT = (
 #              USER VIEWS
 # ============================================================
 def show_profile(chat_id, message_id, tg_id):
-    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    u = ensure_user(tg_id)
     if not u: return
+    is_res = is_active_reseller(u)
     active = db_one("SELECT COUNT(*) c FROM orders WHERE tg_id=? AND status='active'", (tg_id,))["c"]
     total_orders = db_one("SELECT COUNT(*) c FROM orders WHERE tg_id=?", (tg_id,))["c"]
-    reseller_badge = {'approved': '✅ APPROVED', 'pending': '⏳ PENDING', 'rejected': '❌ REJECTED'}.get(u['reseller_status'], '➖ NONE')
+    if is_res:
+        rexp = parse_iso(u.get("reseller_expires_at"))
+        reseller_badge = f"✅ ACTIVE (50% OFF) · exp {rexp.strftime('%d %b %Y') if rexp else '30d'}"
+    else:
+        reseller_badge = "➖ NONE"
     text = (
         f"👤 <b>MY PROFILE</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -762,7 +808,7 @@ def show_orders(chat_id, message_id, tg_id):
     _tg_edit(chat_id, message_id, "\n".join(lines), {"inline_keyboard": kb})
 
 def show_wallet(chat_id, message_id, tg_id):
-    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    u = ensure_user(tg_id)
     total_dep = db_one("SELECT COALESCE(SUM(amount),0) s FROM wallet_txns WHERE tg_id=? AND type='add' AND status='success'", (tg_id,))["s"]
     total_spend = db_one("SELECT COALESCE(SUM(amount),0) s FROM wallet_txns WHERE tg_id=? AND type='deduct' AND status='success'", (tg_id,))["s"]
     success_cnt = db_one("SELECT COUNT(*) c FROM wallet_txns WHERE tg_id=? AND status='success'", (tg_id,))["c"]
@@ -825,36 +871,33 @@ def show_tutorial(chat_id, message_id):
         except Exception: pass
 
 def show_reseller(chat_id, message_id, tg_id):
-    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    u = ensure_user(tg_id)
     if not u: return
-    status = u["reseller_status"]
-    if status == "approved":
+    if is_active_reseller(u):
+        rexp = parse_iso(u.get("reseller_expires_at"))
+        exp_s = rexp.strftime("%d %b %Y · %H:%M UTC") if rexp else "30 Days"
         text = (
             "💼 <b>RESELLER PROGRAM</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            "✅ <b>Status: APPROVED</b>\n\n"
-            "🎉 You get <b>50% OFF</b> on every API purchase!\n"
-            "✨ Discount applied automatically at checkout."
+            "✅ <b>Status: ACTIVE RESELLER (50% OFF)</b>\n\n"
+            f"📅 <b>Expires:</b> {exp_s}\n"
+            "🎉 You already get <b>50% OFF</b> on every API purchase!\n"
+            "✨ Discount is shown automatically in API Shop."
         )
         kb = {"inline_keyboard": [[{"text": "🛍️ API SHOP", "callback_data": "shop"}],
                                    [{"text": "🏠 MAIN MENU", "callback_data": "menu"}]]}
-    elif status == "pending":
-        text = ("💼 <b>RESELLER PROGRAM</b>\n\n⏳ <b>Pending Admin Approval</b>\n\nPlease wait.")
-        kb = back_kb("menu")
-    elif status == "rejected":
-        text = ("💼 <b>RESELLER PROGRAM</b>\n\n❌ <b>Application Rejected</b>\n\nContact support.")
-        kb = back_kb("menu")
     else:
         price = float(get_setting("reseller_price", "149"))
         text = (
-            f"💼 <b>BECOME A RESELLER</b>\n"
+            f"💼 <b>BECOME A RESELLER (1 MONTH)</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"💰 <b>Monthly Fee:</b> ₹{price:.0f}\n\n"
+            f"💰 <b>Monthly Fee:</b> ₹{price:.0f}\n"
+            f"⏱ <b>Validity:</b> 30 Days (Automatic Activation)\n\n"
             f"✨ <b>Benefits:</b>\n"
-            f"   🎁 50% OFF on every API\n"
+            f"   🎁 50% OFF on every API (half price shown in shop)\n"
+            f"   ⚡ Instant activation — no waiting\n"
             f"   📈 Resell to your customers\n"
-            f"   🆘 Priority support\n"
-            f"   📊 Higher limits\n\n"
+            f"   🆘 Priority support\n\n"
             f"💡 Fee is deducted from your wallet balance."
         )
         kb = {"inline_keyboard": [
@@ -864,34 +907,50 @@ def show_reseller(chat_id, message_id, tg_id):
     _tg_edit(chat_id, message_id, text, kb)
 
 def handle_reseller_apply(chat_id, message_id, tg_id):
-    u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    u = ensure_user(tg_id)
     if not u: return
-    if u["reseller_status"] == "approved":
-        _tg_answer_cb(message_id, "Already approved!", True); return
-    if u["reseller_status"] == "pending":
-        _tg_answer_cb(message_id, "Already pending", True); return
+    if is_active_reseller(u):
+        _tg_answer_cb(message_id, "Already an active reseller!", True); return
     price = float(get_setting("reseller_price", "149"))
     if u["wallet"] < price:
         _tg_answer_cb(message_id, "Insufficient balance", True)
         _tg_edit(chat_id, message_id,
                  f"❌ <b>Insufficient Balance</b>\n\n💰 Wallet: ₹{u['wallet']:.2f}\n💳 Required: ₹{price:.0f}",
-                 back_kb("reseller")); return
+                 {"inline_keyboard": [[{"text": "💳 ADD FUND", "callback_data": "addfund"}],
+                                       [{"text": "🔙 BACK", "callback_data": "reseller"}]]})
+        return
+
     new_bal = round(u["wallet"] - price, 2)
-    db_write("UPDATE users SET wallet=?, reseller_status='pending' WHERE tg_id=?", (new_bal, tg_id))
+    expires_at = iso(now_utc() + timedelta(days=30))  # 1 Month validity
+    db_write("UPDATE users SET wallet=?, reseller_status='approved', reseller_expires_at=? WHERE tg_id=?",
+             (new_bal, expires_at, tg_id))
     db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,description,created_at) VALUES (?,?,?,?,?,?)",
-             (tg_id, price, "deduct", "success", "Reseller monthly fee", iso(now_utc())))
+             (tg_id, price, "deduct", "success", "Reseller monthly fee (30 days)", iso(now_utc())))
+
+    exp_s = parse_iso(expires_at).strftime("%d %b %Y · %H:%M UTC")
+    # Notify admin
     admin_chat = get_bot_chat()
     if admin_chat:
         _tg_send(admin_chat,
-                 f"💼 <b>NEW RESELLER REQUEST</b>\n"
-                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                 f"👤 @{u['username'] or 'N/A'}\n"
-                 f"🆔 <code>{tg_id}</code>\n"
-                 f"💰 Paid: ₹{price:.0f}\n\n"
-                 f"👉 Open 🔐 Admin Panel → Resellers to approve.")
+                 f"💼 <b>NEW RESELLER PURCHASED (AUTO-APPROVED)</b>\n"
+                 f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+                 f"👤 <b>User:</b> @{u['username'] or 'N/A'}\n"
+                 f"🆔 <b>TG ID:</b> <code>{tg_id}</code>\n"
+                 f"💰 <b>Paid:</b> ₹{price:.0f}\n"
+                 f"📅 <b>Valid Till:</b> {exp_s}\n\n"
+                 f"👉 Admin Panel → Resellers to manage/remove.")
+
     _tg_edit(chat_id, message_id,
-             "✅ <b>Application submitted!</b>\n\n⏳ Admin will review shortly.",
-             back_kb("menu"))
+             f"🎉 <b>RESELLER ACTIVATED!</b>\n"
+             f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+             f"✅ <b>50% OFF unlocked automatically!</b>\n"
+             f"💰 <b>New Wallet Balance:</b> ₹{new_bal:.2f}\n"
+             f"📅 <b>Valid For:</b> 30 Days (till {exp_s})\n\n"
+             f"💡 Open <b>🛍️ API SHOP</b> — discounted half prices are now active!",
+             {"inline_keyboard": [
+                 [{"text": "🛍️ API SHOP (50% OFF)", "callback_data": "shop"}],
+                 [{"text": "🏠 MAIN MENU", "callback_data": "menu"}]
+             ]})
 
 # ============================================================
 #              BUY FLOW
@@ -914,11 +973,11 @@ def start_buy(chat_id, message_id, cb_id, tg_id, pid, plan):
     if price <= 0:
         _tg_answer_cb(cb_id, "This plan is unavailable", True); return
 
-    user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    user = ensure_user(tg_id)
     if not user:
         _tg_answer_cb(cb_id, "User error", True); return
-    is_reseller = (user["reseller_status"] == "approved")
-    final_price = round(price * 0.5 if is_reseller else price, 2)
+    is_res = is_active_reseller(user)
+    final_price = round(price * 0.5 if is_res else price, 2)
     if user["wallet"] < final_price:
         _tg_answer_cb(cb_id, "Insufficient balance", True)
         _tg_edit(chat_id, message_id,
@@ -933,14 +992,14 @@ def start_buy(chat_id, message_id, cb_id, tg_id, pid, plan):
                  ]}); return
 
     TG_STATE[tg_id] = {"step": "awaiting_buy_name",
-                       "data": {"pid": pid, "plan": plan, "price": final_price, "is_reseller": is_reseller}}
+                       "data": {"pid": pid, "plan": plan, "price": final_price, "is_reseller": is_res}}
     _tg_answer_cb(cb_id)
     _tg_edit(chat_id, message_id,
              f"✏️ <b>ENTER YOUR KEY NAME / OWNER (BY) NAME</b>\n"
              f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
              f"📦 <b>API:</b> {p['name']}\n"
              f"📅 <b>Plan:</b> {PLAN_LABEL[plan]}\n"
-             f"💰 <b>Price to Pay:</b> ₹{final_price:.2f}\n\n"
+             f"💰 <b>Price to Pay:</b> ₹{final_price:.2f}{' (50% Reseller OFF)' if is_res else ''}\n\n"
              f"📝 <b>Please type the name you want on the API key / owner (by):</b>\n"
              f"<i>Example: <code>Shayan</code> or <code>MyStore</code></i>",
              {"inline_keyboard": [[{"text": "❌ CANCEL", "callback_data": f"product_{pid}"}]]})
@@ -959,7 +1018,7 @@ def complete_buy_with_name(chat_id, tg_id, custom_name):
     if p.get("maintenance"):
         _tg_send(chat_id, "🔧 API is under maintenance"); return
 
-    user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+    user = ensure_user(tg_id)
     if not user or user["wallet"] < final_price:
         _tg_send(chat_id, "❌ Insufficient wallet balance."); return
 
@@ -1099,7 +1158,7 @@ def poll_payment_link(chat_id, message_id, link_id, amount, tg_id):
         status = res.get("status", "")
         if status == "paid":
             paid_amt = res.get("amount_paid", int(amount * 100)) / 100.0
-            u = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+            u = ensure_user(tg_id)
             new_bal = round((u["wallet"] if u else 0) + paid_amt, 2)
             db_write("UPDATE users SET wallet=? WHERE tg_id=?", (new_bal, tg_id))
             db_write("UPDATE wallet_txns SET status='success', razorpay_payment_id=? WHERE razorpay_qr_id=?",
@@ -1195,7 +1254,10 @@ def show_admin_user(chat_id, message_id, uid):
     u = db_one("SELECT * FROM users WHERE tg_id=?", (uid,))
     if not u:
         _tg_edit(chat_id, message_id, "❌ User not found", {"inline_keyboard": [[{"text": "🔐 ADMIN MENU", "callback_data": "adm_menu"}]]}); return
+    u = refresh_user_reseller_status(u)
     orders = db_one("SELECT COUNT(*) c FROM orders WHERE tg_id=?", (uid,))["c"]
+    rexp = parse_iso(u.get("reseller_expires_at"))
+    res_txt = f"{u['reseller_status']} ({rexp.strftime('%d %b %Y') if rexp else '—'})"
     text = (
         f"👤 <b>USER DETAIL</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -1203,16 +1265,18 @@ def show_admin_user(chat_id, message_id, uid):
         f"📛 <b>Username:</b> @{u['username'] or 'N/A'}\n"
         f"👋 <b>Name:</b> {u['first_name'] or 'N/A'}\n"
         f"💰 <b>Wallet:</b> ₹{u['wallet']:.2f}\n"
-        f"💼 <b>Reseller:</b> {u['reseller_status']}\n"
+        f"💼 <b>Reseller:</b> {res_txt}\n"
         f"📦 <b>Orders:</b> {orders}\n"
         f"📅 <b>Joined:</b> {u['created_at'][:10]}"
     )
     kb = [
         [{"text": "➕ ADD FUND", "callback_data": f"adm_user_addfund_{uid}"}],
         [{"text": "➖ REMOVE FUND", "callback_data": f"adm_user_rmfund_{uid}"}],
-        [{"text": "« USERS", "callback_data": "adm_users"}],
-        [{"text": "🔐 ADMIN MENU", "callback_data": "adm_menu"}]
     ]
+    if u["reseller_status"] == "approved":
+        kb.append([{"text": "❌ REMOVE RESELLER", "callback_data": f"adm_res_remove_{uid}"}])
+    kb.append([{"text": "« USERS", "callback_data": "adm_users"}])
+    kb.append([{"text": "🔐 ADMIN MENU", "callback_data": "adm_menu"}])
     _tg_edit(chat_id, message_id, text, {"inline_keyboard": kb})
 
 def prompt_user_fund(chat_id, message_id, tg_id, uid, action):
@@ -1334,36 +1398,28 @@ def _process_product_price(chat_id, pid, text):
     _tg_send(chat_id, "✅ <b>Prices updated!</b>\n\n" + "\n".join(f"   {k}: ₹{v:.0f}" for k, v in updates.items()))
 
 def show_admin_resellers(chat_id, message_id):
-    rows = db_fetch("SELECT * FROM users WHERE reseller_status='pending' ORDER BY id DESC")
+    rows = db_fetch("SELECT * FROM users WHERE reseller_status='approved' ORDER BY id DESC")
     if not rows:
-        _tg_edit(chat_id, message_id, "💼 <b>RESELLER REQUESTS</b>\n\n📭 No pending requests.",
+        _tg_edit(chat_id, message_id, "💼 <b>ACTIVE RESELLERS</b>\n\n📭 No active resellers.",
                  {"inline_keyboard": [[{"text": "🔐 ADMIN MENU", "callback_data": "adm_menu"}]]}); return
-    lines = ["💼 <b>PENDING RESELLERS</b>", "━━━━━━━━━━━━━━━━━━━━━━━━━━"]
+    lines = ["💼 <b>ACTIVE RESELLERS</b>", "━━━━━━━━━━━━━━━━━━━━━━━━━━"]
     kb = []
     for u in rows:
-        lines.append(f"\n👤 @{u['username'] or 'N/A'} · 🆔 <code>{u['tg_id']}</code>")
-        kb.append([{"text": f"✅ APPROVE @{u['username'] or u['tg_id']}", "callback_data": f"adm_res_approve_{u['tg_id']}"}])
-        kb.append([{"text": f"❌ REJECT @{u['username'] or u['tg_id']}", "callback_data": f"adm_res_reject_{u['tg_id']}"}])
+        exp = parse_iso(u.get("reseller_expires_at"))
+        exp_s = exp.strftime("%d %b %Y") if exp else "—"
+        status = "🟢 ACTIVE" if is_active_reseller(u) else "🔴 EXPIRED"
+        lines.append(f"\n👤 @{u['username'] or 'N/A'} · 🆔 <code>{u['tg_id']}</code>\n   {status} · Exp: {exp_s}")
+        if u["reseller_status"] == "approved":
+            kb.append([{"text": f"❌ REMOVE RESELLER @{u['username'] or u['tg_id']}", "callback_data": f"adm_res_remove_{u['tg_id']}"}])
     kb.append([{"text": "🔐 ADMIN MENU", "callback_data": "adm_menu"}])
     _tg_edit(chat_id, message_id, "\n".join(lines), {"inline_keyboard": kb})
 
-def admin_approve_reseller(chat_id, message_id, uid):
-    u = db_one("SELECT * FROM users WHERE tg_id=?", (uid,))
-    if not u: return
-    db_write("UPDATE users SET reseller_status='approved' WHERE tg_id=?", (uid,))
+def admin_remove_reseller(chat_id, message_id, uid):
+    db_write("UPDATE users SET reseller_status='none', reseller_expires_at=NULL WHERE tg_id=?", (uid,))
     try:
         _tg_send(uid,
-                 "🎉 <b>RESELLER APPROVED!</b>\n"
-                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                 "✅ You are now an official reseller.\n"
-                 "💰 You get <b>50% OFF</b> on every API purchase!",
-                 {"inline_keyboard": [[{"text": "🛍️ API SHOP", "callback_data": "shop"}]]})
-    except Exception: pass
-    show_admin_resellers(chat_id, message_id)
-
-def admin_reject_reseller(chat_id, message_id, uid):
-    db_write("UPDATE users SET reseller_status='rejected' WHERE tg_id=?", (uid,))
-    try: _tg_send(uid, "❌ <b>Reseller request rejected.</b>")
+                 "⚠️ <b>Your Reseller Status has been removed by Admin.</b>\n\n"
+                 "You will now see normal API prices.")
     except Exception: pass
     show_admin_resellers(chat_id, message_id)
 
@@ -1455,9 +1511,11 @@ def tg_handle_update(update):
             _tg_edit(chat_id, message_id, WELCOME_TEXT, main_menu_kb(tg_id))
         elif data == "shop":
             _tg_answer_cb(cb["id"])
+            user_row = ensure_user(tg_id)
+            res_note = "\n🎉 <b>Reseller 50% OFF applied!</b>" if is_active_reseller(user_row) else ""
             _tg_edit(chat_id, message_id,
-                     f"🛍️ <b>API SHOP</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📡 <b>{TOTAL_TOOLS} APIs Available — Pre-Priced</b>\n👇 Select an API:",
-                     shop_kb())
+                     f"🛍️ <b>API SHOP</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📡 <b>{TOTAL_TOOLS} APIs Available — Pre-Priced</b>{res_note}\n👇 Select an API:",
+                     shop_kb(tg_id))
         elif data == "profile":
             _tg_answer_cb(cb["id"]); show_profile(chat_id, message_id, tg_id)
         elif data == "orders":
@@ -1512,15 +1570,17 @@ def tg_handle_update(update):
                          back_kb("shop")); return
             ep = format_endpoints_html(p)
             desc = p.get("description") or "No description"
+            user_row = ensure_user(tg_id)
+            res_note = "\n🎉 <b>Reseller 50% OFF applied below!</b>" if is_active_reseller(user_row) else ""
             text = (
                 f"{emo} <b>{p['name']}</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                 f"📝 {desc}\n\n"
                 f"🔗 <b>Full Endpoint:</b>\n{ep}\n\n"
-                f"📊 <b>Limit:</b> 5000 requests\n\n"
+                f"📊 <b>Limit:</b> 5000 requests{res_note}\n\n"
                 f"👇 <b>Choose a plan:</b>"
             )
-            _tg_edit(chat_id, message_id, text, product_kb(pid))
+            _tg_edit(chat_id, message_id, text, product_kb(pid, tg_id))
         elif data.startswith("buy_"):
             parts = data.split("_")
             start_buy(chat_id, message_id, cb["id"], tg_id, int(parts[1]), parts[2])
@@ -1544,6 +1604,8 @@ def tg_handle_update(update):
                      admin_menu_kb())
         elif data == "adm_resellers":
             _tg_answer_cb(cb["id"]); show_admin_resellers(chat_id, message_id)
+        elif data.startswith("adm_res_remove_"):
+            _tg_answer_cb(cb["id"]); admin_remove_reseller(chat_id, message_id, int(data.split("_")[-1]))
         elif data == "adm_wallet":
             _tg_answer_cb(cb["id"])
             _tg_edit(chat_id, message_id,
@@ -1580,10 +1642,6 @@ def tg_handle_update(update):
         elif data.startswith("adm_prod_"):
             _tg_answer_cb(cb["id"])
             show_admin_product(chat_id, message_id, int(data.split("_")[-1]))
-        elif data.startswith("adm_res_approve_"):
-            _tg_answer_cb(cb["id"]); admin_approve_reseller(chat_id, message_id, int(data.split("_")[-1]))
-        elif data.startswith("adm_res_reject_"):
-            _tg_answer_cb(cb["id"]); admin_reject_reseller(chat_id, message_id, int(data.split("_")[-1]))
         elif data.startswith("adm_tut_del_"):
             _tg_answer_cb(cb["id"]); admin_delete_tutorial(chat_id, message_id, int(data.split("_")[-1]))
         else:
@@ -2081,6 +2139,9 @@ def api_products_delete(pid):
 def api_users_list():
     q = (request.args.get("q") or "").strip().lower()
     rows = db_fetch("SELECT * FROM users ORDER BY id DESC LIMIT 500")
+    for r in rows:
+        refresh_user_reseller_status(r)
+        r["reseller_active"] = is_active_reseller(r)
     if q:
         rows = [r for r in rows if q in str(r["tg_id"]) or q in (r["username"] or "").lower()
                 or q in (r["first_name"] or "").lower()]
@@ -2128,23 +2189,18 @@ def api_orders_list():
 @app.route("/admin/api/resellers", methods=["GET"])
 @admin_required
 def api_resellers_list():
-    rows = db_fetch("SELECT * FROM users WHERE reseller_status IN ('pending','approved','rejected') ORDER BY id DESC")
+    rows = db_fetch("SELECT * FROM users WHERE reseller_status='approved' OR reseller_status='pending' ORDER BY id DESC")
+    for r in rows:
+        refresh_user_reseller_status(r)
+        r["reseller_active"] = is_active_reseller(r)
     return jsonify(ok=True, resellers=rows)
 
-@app.route("/admin/api/resellers/<int:tg_id>/approve", methods=["POST"])
+@app.route("/admin/api/resellers/<int:tg_id>/remove", methods=["POST"])
 @admin_required
-def api_reseller_approve(tg_id):
-    db_write("UPDATE users SET reseller_status='approved' WHERE tg_id=?", (tg_id,))
-    try: _tg_send(tg_id, "🎉 <b>RESELLER APPROVED!</b>\n\n✅ You get <b>50% OFF</b> on every API!",
-                  {"inline_keyboard": [[{"text": "🛍️ API SHOP", "callback_data": "shop"}]]})
-    except Exception: pass
-    return jsonify(ok=True)
-
-@app.route("/admin/api/resellers/<int:tg_id>/reject", methods=["POST"])
-@admin_required
-def api_reseller_reject(tg_id):
-    db_write("UPDATE users SET reseller_status='rejected' WHERE tg_id=?", (tg_id,))
-    try: _tg_send(tg_id, "❌ <b>Reseller request rejected.</b>")
+def api_reseller_remove(tg_id):
+    db_write("UPDATE users SET reseller_status='none', reseller_expires_at=NULL WHERE tg_id=?", (tg_id,))
+    try:
+        _tg_send(tg_id, "⚠️ <b>Your Reseller Status has been removed by Admin.</b>")
     except Exception: pass
     return jsonify(ok=True)
 
@@ -2619,11 +2675,11 @@ tr:hover td{background:rgba(0,229,255,.04)}
       </section>
       <section class="view" id="view-resellers">
         <div class="panel" style="margin-top:0">
-          <div class="panel-head"><h2>RESELLERS</h2><div class="spacer"></div>
+          <div class="panel-head"><h2>RESELLERS (1 MONTH AUTO)</h2><div class="spacer"></div>
             <button class="btn ghost" onclick="loadResellers()">REFRESH</button></div>
           <div class="tbl-wrap"><table>
-            <thead><tr><th>TG ID</th><th>Username</th><th>Wallet</th><th>Status</th><th>Joined</th><th>Actions</th></tr></thead>
-            <tbody id="resellersBody"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+            <thead><tr><th>TG ID</th><th>Username</th><th>Wallet</th><th>Status</th><th>Expires</th><th>Joined</th><th>Actions</th></tr></thead>
+            <tbody id="resellersBody"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
           </table></div>
         </div>
       </section>
@@ -2681,7 +2737,7 @@ tr:hover td{background:rgba(0,229,255,.04)}
           <label class="fl">🆘 SUPPORT USERNAME</label>
           <div style="display:flex;gap:8px"><input id="supportUser" placeholder="asgardx5">
             <button class="btn" onclick="saveSupport(this)">SAVE</button></div>
-          <label class="fl">💰 RESELLER PRICE (₹)</label>
+          <label class="fl">💰 RESELLER PRICE (₹ / Month)</label>
           <div style="display:flex;gap:8px"><input id="resellerPrice" type="number" value="149">
             <button class="btn" onclick="saveResellerPrice(this)">SAVE</button></div>
           <label class="fl">🌐 PUBLIC BASE URL</label>
@@ -3088,9 +3144,8 @@ async function loadUsers(){
     '<td>'+(u.username ? '@'+esc(u.username) : '<span style="color:#7b93b5">—</span>')+'</td>' +
     '<td>'+esc(u.first_name||'')+'</td>' +
     '<td><b style="color:var(--green)">₹'+(u.wallet||0).toFixed(2)+'</b></td>' +
-    '<td>'+(u.reseller_status==='approved'?'<span class="badge b-active">APPROVED</span>':
-      u.reseller_status==='pending'?'<span class="badge b-pending">PENDING</span>':
-      u.reseller_status==='rejected'?'<span class="badge b-exp">REJECTED</span>':'<span style="color:#7b93b5">—</span>')+'</td>' +
+    '<td>'+(u.reseller_active ? '<span class="badge b-active">ACTIVE (50%)</span>' :
+      (u.reseller_status==='approved' ? '<span class="badge b-exp">EXPIRED</span>' : '<span style="color:#7b93b5">—</span>'))+'</td>' +
     '<td style="font-size:11px">'+(u.created_at||'').slice(0,10)+'</td>' +
     '<td><div class="acts">' +
       '<button class="btn green sm" data-act="addfund" data-id="'+u.tg_id+'">+₹</button>' +
@@ -3137,27 +3192,27 @@ async function loadResellers(){
   const d = await jget('/admin/api/resellers');
   if(!d || !d.ok) return;
   const tb = $('#resellersBody');
-  if(!d.resellers.length){ tb.innerHTML = '<tr><td colspan="6" class="empty">No resellers</td></tr>'; return; }
+  if(!d.resellers.length){ tb.innerHTML = '<tr><td colspan="7" class="empty">No resellers</td></tr>'; return; }
   tb.innerHTML = d.resellers.map(u => {
-    const badge = u.reseller_status === 'approved' ? '<span class="badge b-active">APPROVED</span>' :
-      u.reseller_status === 'pending' ? '<span class="badge b-pending">PENDING</span>' :
-      '<span class="badge b-exp">REJECTED</span>';
-    const actions = u.reseller_status === 'pending' ?
-      '<div class="acts"><button class="btn green sm" data-act="approve" data-id="'+u.tg_id+'">APPROVE</button>' +
-      '<button class="btn red sm" data-act="reject" data-id="'+u.tg_id+'">REJECT</button></div>' :
-      '<span style="color:#7b93b5">—</span>';
+    const exp_s = u.reseller_expires_at ? new Date(u.reseller_expires_at).toLocaleDateString() : '—';
+    const badge = u.reseller_active ? '<span class="badge b-active">ACTIVE (50% OFF)</span>' : '<span class="badge b-exp">EXPIRED</span>';
+    const actions = '<button class="btn red sm" data-act="remove" data-id="'+u.tg_id+'">REMOVE RESELLER</button>';
     return '<tr><td><span class="mono">'+u.tg_id+'</span></td>' +
       '<td>'+(u.username ? '@'+esc(u.username) : 'N/A')+'</td>' +
       '<td><b>₹'+(u.wallet||0).toFixed(2)+'</b></td>' +
       '<td>'+badge+'</td>' +
+      '<td style="font-size:11px">'+exp_s+'</td>' +
       '<td style="font-size:11px">'+(u.created_at||'').slice(0,10)+'</td>' +
       '<td>'+actions+'</td></tr>';
   }).join('');
 }
 $('#resellersBody').addEventListener('click', async e => {
   const btn = e.target.closest('button[data-act]'); if(!btn) return;
-  const r = await jsend('/admin/api/resellers/'+btn.dataset.id+'/'+btn.dataset.act, 'POST', {}, btn);
-  toast(r&&r.ok?'Done':'Failed', r&&r.ok?'ok':'err'); loadResellers();
+  if(btn.dataset.act === 'remove'){
+    if(!confirm('Remove this reseller permanently?')) return;
+    const r = await jsend('/admin/api/resellers/'+btn.dataset.id+'/remove', 'POST', {}, btn);
+    toast(r&&r.ok?'Reseller removed':'Failed', r&&r.ok?'ok':'err'); loadResellers();
+  }
 });
 
 async function loadTutorials(){
