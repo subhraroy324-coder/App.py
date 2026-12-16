@@ -1,19 +1,13 @@
 # ============================================================
-#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v14)
-#  FamPay Gateway + QR Center Logo Upload/Remove
+#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v13)
+#  FamPay Gateway · Auto-Reseller 30d · Full-Width UI
 # ============================================================
 
-import os, sqlite3, secrets, requests, threading, time, re, base64, json, io, struct, zlib
+import os, sqlite3, secrets, requests, threading, time, re, base64, json
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask import Flask, request, jsonify, session, redirect, Response, has_request_context
-
-try:
-    from PIL import Image, ImageDraw
-    HAS_PIL = True
-except Exception:
-    HAS_PIL = False
 
 # ----------------------------- CONFIG -----------------------------
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -43,6 +37,7 @@ BRAND = os.environ.get("BRAND", "SHAYAN_EXPLORER")
 TELEGRAM_CONTACT = os.environ.get("TELEGRAM_CONTACT", "asgardx5").strip().lstrip("@")
 TELEGRAM_URL = f"https://t.me/{TELEGRAM_CONTACT}"
 
+# ✅ Default FamPay Gateway API Key
 DEFAULT_FAMPAY_API_KEY = "fam_4931e418dd77ad299762d65f7f6c9a5e525db6d7"
 
 app = Flask(__name__)
@@ -233,7 +228,6 @@ def get_public_url(): return get_setting("public_base_url") or os.environ.get("P
 def get_channel_id(): return get_setting("tg_channel_id", "")
 def get_support_username(): return get_setting("support_username", TELEGRAM_CONTACT).lstrip("@")
 def get_fampay_key(): return get_setting("fampay_api_key", DEFAULT_FAMPAY_API_KEY)
-def get_qr_logo_b64(): return get_setting("qr_logo_b64", "")
 def is_maintenance(): return get_setting("maintenance_mode", "0") == "1"
 def is_admin_user(tg_id):
     a = get_bot_chat().strip()
@@ -343,7 +337,6 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER NOT NULL,
             amount REAL NOT NULL, type TEXT NOT NULL, status TEXT DEFAULT 'pending',
             razorpay_qr_id TEXT DEFAULT '', razorpay_payment_id TEXT DEFAULT '',
-            fampay_order_id TEXT DEFAULT '',
             description TEXT DEFAULT '', created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS api_products(
@@ -373,6 +366,7 @@ def init_db():
         except sqlite3.OperationalError: pass
         try: c.execute("ALTER TABLE users ADD COLUMN reseller_expires_at TEXT")
         except sqlite3.OperationalError: pass
+        # Migrate old razorpay columns to fampay (optional)
         try: c.execute("ALTER TABLE wallet_txns ADD COLUMN fampay_order_id TEXT DEFAULT ''")
         except sqlite3.OperationalError: pass
         c.commit()
@@ -382,185 +376,6 @@ def init_db():
     except Exception as e: print(f"[seed] {e}")
 
 init_db()
-
-# ============================================================
-#       QR IMAGE COMPOSITOR (Pillow + Pure-Python PNG Fallback)
-# ============================================================
-def _paeth(a, b, c):
-    p = a + b - c
-    pa = abs(p - a); pb = abs(p - b); pc = abs(p - c)
-    if pa <= pb and pa <= pc: return a
-    if pb <= pc: return b
-    return c
-
-def _decode_png_rgb(data):
-    """Decode non-interlaced 8-bit PNG (types 0,2,3,6) to (w,h,bytearray RGB)."""
-    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ValueError("Not PNG")
-    pos = 8
-    width = height = bit_depth = color_type = interlace = 0
-    idat = bytearray()
-    palette = []
-    while pos + 8 <= len(data):
-        length = struct.unpack(">I", data[pos:pos+4])[0]
-        ctype = data[pos+4:pos+8]
-        chunk = data[pos+8:pos+8+length]
-        pos += 12 + length
-        if ctype == b"IHDR":
-            width, height, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", chunk)
-        elif ctype == b"PLTE":
-            for i in range(0, len(chunk), 3):
-                palette.append((chunk[i], chunk[i+1], chunk[i+2]))
-        elif ctype == b"IDAT":
-            idat.extend(chunk)
-        elif ctype == b"IEND":
-            break
-    if bit_depth != 8 or interlace != 0:
-        raise ValueError("Unsupported PNG format")
-    bpp = {0: 1, 2: 3, 3: 1, 6: 4}.get(color_type)
-    if not bpp:
-        raise ValueError("Unsupported color type")
-    raw = zlib.decompress(bytes(idat))
-    stride = width * bpp
-    out = bytearray(height * stride)
-    prev = bytearray(stride)
-    idx = 0
-    for y in range(height):
-        ftype = raw[idx]; idx += 1
-        line = bytearray(raw[idx:idx+stride]); idx += stride
-        if ftype == 1:  # Sub
-            for i in range(bpp, stride):
-                line[i] = (line[i] + line[i - bpp]) & 0xFF
-        elif ftype == 2:  # Up
-            for i in range(stride):
-                line[i] = (line[i] + prev[i]) & 0xFF
-        elif ftype == 3:  # Average
-            for i in range(stride):
-                a = line[i - bpp] if i >= bpp else 0
-                b = prev[i]
-                line[i] = (line[i] + ((a + b) >> 1)) & 0xFF
-        elif ftype == 4:  # Paeth
-            for i in range(stride):
-                a = line[i - bpp] if i >= bpp else 0
-                b = prev[i]
-                c = prev[i - bpp] if i >= bpp else 0
-                line[i] = (line[i] + _paeth(a, b, c)) & 0xFF
-        out[y*stride:(y+1)*stride] = line
-        prev = line
-
-    rgb = bytearray(width * height * 3)
-    if color_type == 2:
-        rgb[:] = out
-    elif color_type == 6:
-        for i in range(width * height):
-            r, g, b, a = out[i*4:i*4+4]
-            rgb[i*3] = (r * a + 255 * (255 - a)) // 255
-            rgb[i*3+1] = (g * a + 255 * (255 - a)) // 255
-            rgb[i*3+2] = (b * a + 255 * (255 - a)) // 255
-    elif color_type == 0:
-        for i in range(width * height):
-            g = out[i]
-            rgb[i*3] = rgb[i*3+1] = rgb[i*3+2] = g
-    elif color_type == 3:
-        for i in range(width * height):
-            pi = out[i]
-            if pi < len(palette):
-                r, g, b = palette[pi]
-                rgb[i*3], rgb[i*3+1], rgb[i*3+2] = r, g, b
-    return width, height, rgb
-
-def _encode_rgb_png(width, height, rgb):
-    def chunk(ctype, data):
-        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
-    raw = bytearray()
-    stride = width * 3
-    for y in range(height):
-        raw.append(0)
-        raw.extend(rgb[y*stride:(y+1)*stride])
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" +
-            chunk(b"IHDR", ihdr) +
-            chunk(b"IDAT", zlib.compress(bytes(raw), 6)) +
-            chunk(b"IEND", b""))
-
-def _parse_data_uri(data_uri):
-    if not data_uri: return None, None
-    if "," in data_uri:
-        hdr, b64 = data_uri.split(",", 1)
-        mime = "image/png"
-        if ":" in hdr: mime = hdr.split(":")[1].split(";")[0]
-        return mime, base64.b64decode(b64)
-    return "image/png", base64.b64decode(data_uri)
-
-def compose_qr_with_logo(qr_png_bytes, logo_data_uri=None):
-    """Overlay uploaded logo in center of QR PNG. Works with Pillow or pure-Python fallback."""
-    if not logo_data_uri:
-        return qr_png_bytes
-    try:
-        _, logo_bytes = _parse_data_uri(logo_data_uri)
-        if not logo_bytes:
-            return qr_png_bytes
-    except Exception:
-        return qr_png_bytes
-
-    # 1) Try Pillow first
-    if HAS_PIL:
-        try:
-            qr = Image.open(io.BytesIO(qr_png_bytes)).convert("RGB")
-            logo = Image.open(io.BytesIO(logo_bytes)).convert("RGBA")
-            qw, qh = qr.size
-            max_logo = int(min(qw, qh) * 0.23)
-            if max_logo < 32: max_logo = 32
-            logo.thumbnail((max_logo, max_logo), Image.LANCZOS)
-            lw, lh = logo.size
-            pad = max(6, int(min(qw, qh) * 0.025))
-            box_w, box_h = lw + pad * 2, lh + pad * 2
-            bx = (qw - box_w) // 2
-            by = (qh - box_h) // 2
-            draw = ImageDraw.Draw(qr)
-            draw.rounded_rectangle([bx, by, bx + box_w, by + box_h], radius=max(4, pad), fill=(255, 255, 255))
-            qr.paste(logo, ((qw - lw) // 2, (qh - lh) // 2), logo)
-            out = io.BytesIO()
-            qr.save(out, format="PNG")
-            return out.getvalue()
-        except Exception as e:
-            print(f"[qr-logo-PIL] {e}")
-
-    # 2) Pure-Python PNG fallback
-    try:
-        qw, qh, qr_rgb = _decode_png_rgb(qr_png_bytes)
-        try:
-            lw, lh, l_rgb = _decode_png_rgb(logo_bytes)
-        except Exception:
-            return qr_png_bytes
-        max_logo = max(32, int(min(qw, qh) * 0.23))
-        scale = min(max_logo / lw, max_logo / lh)
-        nw = max(1, int(lw * scale))
-        nh = max(1, int(lh * scale))
-        pad = max(6, int(min(qw, qh) * 0.025))
-        bw, bh = nw + pad * 2, nh + pad * 2
-        bx = (qw - bw) // 2
-        by = (qh - bh) // 2
-        # Fill white box
-        for y in range(max(0, by), min(qh, by + bh)):
-            row_off = y * qw * 3
-            for x in range(max(0, bx), min(qw, bx + bw)):
-                p = row_off + x * 3
-                qr_rgb[p] = qr_rgb[p+1] = qr_rgb[p+2] = 255
-        # Paste resized logo (nearest neighbor)
-        ox = (qw - nw) // 2
-        oy = (qh - nh) // 2
-        for y in range(nh):
-            sy = min(lh - 1, int(y * lh / nh))
-            for x in range(nw):
-                sx = min(lw - 1, int(x * lw / nw))
-                sp = (sy * lw + sx) * 3
-                dp = ((oy + y) * qw + (ox + x)) * 3
-                qr_rgb[dp:dp+3] = l_rgb[sp:sp+3]
-        return _encode_rgb_png(qw, qh, qr_rgb)
-    except Exception as e:
-        print(f"[qr-logo-pure] {e}")
-        return qr_png_bytes
 
 # ----------------------------- AUTH ------------------------------
 def admin_required(f):
@@ -668,51 +483,6 @@ def fampay_check_order(order_id):
     except Exception as e:
         return {"error": str(e)}
 
-def build_qr_with_logo(order_data, amount):
-    """Fetch FamPay QR or generate PNG QR, then embed uploaded logo in center if set."""
-    qr_url = (order_data.get("qr_url") or "").strip()
-    checkout_url = (order_data.get("checkout_url") or "").strip()
-    qr_data = (order_data.get("qr_data") or order_data.get("upi_uri") or "").strip()
-    logo_b64 = get_qr_logo_b64()
-
-    qr_png_bytes = None
-
-    # 1) Try fetching qr_url directly if it's an image URL
-    if qr_url.startswith("http"):
-        try:
-            r = requests.get(qr_url, timeout=20)
-            ctype = (r.headers.get("Content-Type") or "").lower()
-            if r.status_code == 200 and ("image/png" in ctype or "image/jpeg" in ctype or "image/jpg" in ctype):
-                if HAS_PIL:
-                    qr_png_bytes = r.content
-                else:
-                    if "image/png" in ctype or r.content.startswith(b"\x89PNG"):
-                        qr_png_bytes = r.content
-                    else:
-                        # JPEG without Pillow -> regenerate PNG via qrserver below
-                        qr_png_bytes = None
-        except Exception:
-            qr_png_bytes = None
-
-    # 2) Fallback / standard PNG QR generation via qrserver
-    if qr_png_bytes is None:
-        encode_val = qr_data or checkout_url or qr_url or f"FamPay Order ₹{amount}"
-        qr_api = f"https://api.qrserver.com/v1/create-qr-code/?size=500x500&data={requests.utils.quote(encode_val, safe='')}&bgcolor=ffffff&color=000000&margin=10"
-        try:
-            r = requests.get(qr_api, timeout=20)
-            if r.status_code == 200 and r.content.startswith(b"\x89PNG"):
-                qr_png_bytes = r.content
-        except Exception:
-            qr_png_bytes = None
-
-    if qr_png_bytes is None:
-        return None
-
-    # 3) Composite logo in center
-    if logo_b64:
-        qr_png_bytes = compose_qr_with_logo(qr_png_bytes, logo_b64)
-    return qr_png_bytes
-
 # ============================================================
 #              TELEGRAM BOT CORE
 # ============================================================
@@ -739,23 +509,6 @@ def _tg_photo(chat_id, photo, caption=None, reply_markup=None):
     if caption: params["caption"] = caption[:1020]; params["parse_mode"] = "HTML"
     if reply_markup: params["reply_markup"] = reply_markup
     return _tg_api("sendPhoto", **params)
-
-def _tg_send_photo_bytes(chat_id, image_bytes, filename="qr.png", caption=None, reply_markup=None):
-    token = get_bot_token()
-    if not token: return None
-    url = f"https://api.telegram.org/bot{token}/sendPhoto"
-    data = {"chat_id": str(chat_id)}
-    if caption:
-        data["caption"] = caption[:1020]
-        data["parse_mode"] = "HTML"
-    if reply_markup:
-        data["reply_markup"] = json.dumps(reply_markup)
-    try:
-        files = {"photo": (filename, image_bytes, "image/png")}
-        r = requests.post(url, data=data, files=files, timeout=30)
-        return r.json()
-    except Exception:
-        return None
 
 def _tg_edit(chat_id, message_id, text, reply_markup=None):
     params = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
@@ -1308,7 +1061,7 @@ def complete_buy_with_name(chat_id, tg_id, custom_name):
              {"inline_keyboard": kb})
 
 # ============================================================
-#              ADD FUND · FamPay Gateway + QR Logo Center
+#              ADD FUND · FamPay Gateway (QR + Link)
 # ============================================================
 def start_addfund(chat_id, message_id, cb_id, tg_id):
     TG_STATE[tg_id] = {"step": "awaiting_fund_amount"}
@@ -1340,21 +1093,18 @@ def handle_fund_amount(chat_id, tg_id, text):
         if loading and loading.get("ok"): _tg_delete(chat_id, loading["result"]["message_id"])
         _tg_send(chat_id, f"❌ <b>FamPay error</b>\n\n{order_data['error']}")
         return
-    if "qr_url" not in order_data and "checkout_url" not in order_data:
+    if "qr_url" not in order_data:
         if loading and loading.get("ok"): _tg_delete(chat_id, loading["result"]["message_id"])
         _tg_send(chat_id, "❌ Invalid response from FamPay.")
         return
 
-    order_id = order_data.get("order_id") or secrets.token_hex(8)
+    order_id = order_data["order_id"]
+    qr_url = order_data["qr_url"]
     checkout_url = order_data.get("checkout_url", "")
-    qr_url_raw = order_data.get("qr_url", "")
     payable = order_data.get("payable_amount", amt)
 
     db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,fampay_order_id,description,created_at) VALUES (?,?,?,?,?,?,?)",
              (tg_id, amt, "add", "pending", order_id, f"Wallet top-up ₹{amt}", iso(now_utc())))
-
-    # Build QR PNG (with center logo if uploaded)
-    qr_png_bytes = build_qr_with_logo(order_data, amt)
 
     if loading and loading.get("ok"): _tg_delete(chat_id, loading["result"]["message_id"])
 
@@ -1369,21 +1119,15 @@ def handle_fund_amount(chat_id, tg_id, text):
     kb = []
     if checkout_url:
         kb.append([{"text": "🔗 PAY VIA LINK", "url": checkout_url}])
-    if qr_url_raw and qr_url_raw.startswith("http"):
-        kb.append([{"text": "📋 COPY QR LINK", "copy_text": {"text": qr_url_raw}}])
+    if qr_url:
+        kb.append([{"text": "📋 COPY QR LINK", "copy_text": {"text": qr_url}}])
     kb.append([{"text": "❌ CANCEL", "callback_data": "menu"}])
-
-    msg = None
-    if qr_png_bytes:
-        msg = _tg_send_photo_bytes(chat_id, qr_png_bytes, "fampay_qr.png", caption=caption,
-                                   reply_markup={"inline_keyboard": kb})
-    elif qr_url_raw.startswith("http"):
-        msg = _tg_photo(chat_id, qr_url_raw, caption=caption, reply_markup={"inline_keyboard": kb})
-
+    msg = _tg_photo(chat_id, qr_url, caption=caption, reply_markup={"inline_keyboard": kb})
     if not msg or not msg.get("ok"):
+        # Fallback: send text with link
         fallback_text = f"💳 <b>Pay ₹{payable}</b>\n\n"
         if checkout_url: fallback_text += f"🔗 {checkout_url}\n"
-        if qr_url_raw: fallback_text += f"🖼 QR: {qr_url_raw}\n"
+        if qr_url: fallback_text += f"🖼 QR: {qr_url}\n"
         msg = _tg_send(chat_id, fallback_text, {"inline_keyboard": kb})
         if not msg or not msg.get("ok"):
             _tg_send(chat_id, "❌ Could not send payment info.")
@@ -1707,7 +1451,6 @@ def admin_delete_tutorial(chat_id, message_id, tid):
     show_admin_tutorials(chat_id, message_id)
 
 def show_admin_settings(chat_id, message_id):
-    logo_status = "✅ Uploaded" if get_qr_logo_b64() else "➖ Not set"
     text = (
         f"⚙️ <b>SETTINGS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -1715,9 +1458,8 @@ def show_admin_settings(chat_id, message_id):
         f"💼 <b>Reseller Price:</b> ₹{get_setting('reseller_price','149')}\n"
         f"🆘 <b>Support:</b> @{get_support_username()}\n"
         f"📢 <b>Channel:</b> {get_channel_id() or 'Not set'}\n"
-        f"💳 <b>FamPay:</b> ✅ Configured\n"
-        f"🖼️ <b>QR Center Logo:</b> {logo_status}\n\n"
-        f"💡 <i>Use web admin panel for QR logo upload/remove, FamPay key and bot token.</i>"
+        f"💳 <b>FamPay:</b> ✅ Configured\n\n"
+        f"💡 <i>Use web admin panel for full settings including FamPay API key and bot token.</i>"
     )
     _tg_edit(chat_id, message_id, text, {"inline_keyboard": [
         [{"text": "🔧 TOGGLE MAINTENANCE", "callback_data": "adm_maint"}],
@@ -1735,6 +1477,7 @@ def admin_toggle_maint(chat_id, message_id):
 #              MASTER UPDATE DISPATCHER
 # ============================================================
 def tg_handle_update(update):
+    # ---------- Callback queries ----------
     if "callback_query" in update:
         cb = update["callback_query"]
         chat = cb["message"]["chat"]; chat_id = chat["id"]
@@ -1750,6 +1493,7 @@ def tg_handle_update(update):
         if data.startswith("adm_") and not is_admin_user(chat_id):
             _tg_answer_cb(cb["id"], "⛔ Admin only", True); return
 
+        # --- User callbacks ---
         if data == "menu":
             _tg_answer_cb(cb["id"])
             _tg_edit(chat_id, message_id, WELCOME_TEXT, main_menu_kb(tg_id))
@@ -1828,6 +1572,7 @@ def tg_handle_update(update):
         elif data.startswith("buy_"):
             parts = data.split("_")
             start_buy(chat_id, message_id, cb["id"], tg_id, int(parts[1]), parts[2])
+        # --- Admin callbacks ---
         elif data == "adm_menu":
             _tg_answer_cb(cb["id"]); show_admin_menu(chat_id, message_id, tg_id)
         elif data == "adm_stats":
@@ -1891,6 +1636,7 @@ def tg_handle_update(update):
             _tg_answer_cb(cb["id"])
         return
 
+    # ---------- Messages ----------
     msg = update.get("message") or update.get("edited_message")
     if not msg: return
     chat = msg.get("chat") or {}; chat_id = chat.get("id")
@@ -1902,6 +1648,7 @@ def tg_handle_update(update):
     low = text.lower()
     if "@" in low: low = low.split("@")[0]
 
+    # Admin commands
     if low == "/admin":
         if not is_admin_user(chat_id):
             _tg_send(chat_id, "⛔ <b>Admin only.</b>"); return
@@ -1926,6 +1673,7 @@ def tg_handle_update(update):
     if low == "/cancel":
         TG_STATE.pop(tg_id, None); _tg_send(chat_id, "❌ Cancelled."); return
 
+    # /start with fire emoji flow
     if low == "/start":
         if is_maintenance() and not is_admin_user(chat_id):
             _tg_send(chat_id, "🔧 <b>Bot is under maintenance.</b>"); return
@@ -1941,6 +1689,7 @@ def tg_handle_update(update):
             _tg_send(chat_id, "🔧 <b>Bot is under maintenance.</b>"); return
         _tg_send(chat_id, WELCOME_TEXT, main_menu_kb(tg_id)); return
 
+    # Admin upload video
     if is_admin_user(chat_id) and msg.get("video"):
         file_id = msg["video"]["file_id"]
         caption = msg.get("caption") or "Purchase Tutorial"
@@ -1949,6 +1698,7 @@ def tg_handle_update(update):
         _tg_send(chat_id, "✅ <b>Tutorial video saved!</b>\n\n💡 Users can now see it in 🎬 PURCHASE TUTORIAL.")
         return
 
+    # State machine handlers
     state = TG_STATE.get(tg_id)
     if state:
         step = state.get("step", "")
@@ -1992,6 +1742,7 @@ def tg_handle_update(update):
             TG_STATE.pop(tg_id, None)
             _process_product_price(chat_id, pid, text); return
 
+    # Default
     if is_maintenance() and not is_admin_user(chat_id):
         _tg_send(chat_id, "🔧 <b>Bot is under maintenance.</b>"); return
     _tg_send(chat_id, WELCOME_TEXT, main_menu_kb(tg_id))
@@ -2145,8 +1896,7 @@ def health():
     return jsonify(ok=True, brand=BRAND, time=iso(now_utc()), db=DB_PATH,
                    telegram=bool(get_bot_token()), contact=TELEGRAM_CONTACT,
                    upstream=UPSTREAM_BASE, tools=len(TOOLS),
-                   maintenance=is_maintenance(), bot_running=TG_POLL_RUNNING,
-                   qr_logo=bool(get_qr_logo_b64()))
+                   maintenance=is_maintenance(), bot_running=TG_POLL_RUNNING)
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
@@ -2587,47 +2337,6 @@ def api_save_public_url():
     return jsonify(ok=True)
 
 # ============================================================
-#       QR CENTER LOGO UPLOAD / REMOVE API
-# ============================================================
-@app.route("/admin/api/settings/qr-logo", methods=["GET", "POST", "DELETE"])
-@super_admin_required
-def api_qr_logo():
-    if request.method == "GET":
-        b64 = get_qr_logo_b64()
-        return jsonify(ok=True, has_logo=bool(b64), logo_b64=b64)
-    if request.method == "DELETE":
-        set_setting("qr_logo_b64", "")
-        return jsonify(ok=True)
-    # POST upload
-    raw_bytes = None
-    mime = "image/png"
-    if "file" in request.files:
-        f = request.files["file"]
-        raw_bytes = f.read()
-        mime = f.mimetype or "image/png"
-    else:
-        d = request.get_json(silent=True) or {}
-        b64_in = (d.get("logo_b64") or "").strip()
-        if b64_in:
-            if "," in b64_in:
-                hdr, b64_in = b64_in.split(",", 1)
-                if ":" in hdr:
-                    mime = hdr.split(":")[1].split(";")[0]
-            try:
-                raw_bytes = base64.b64decode(b64_in)
-            except Exception:
-                return jsonify(ok=False, error="Invalid base64"), 400
-    if not raw_bytes:
-        return jsonify(ok=False, error="No image provided"), 400
-    if len(raw_bytes) > 1024 * 1024:
-        return jsonify(ok=False, error="Logo too large (max 1MB)"), 400
-    if not (raw_bytes.startswith(b"\x89PNG") or raw_bytes.startswith(b"\xff\xd8") or raw_bytes.startswith(b"RIFF")):
-        return jsonify(ok=False, error="Unsupported image format (use PNG/JPG/WEBP)"), 400
-    b64_data = f"data:{mime};base64," + base64.b64encode(raw_bytes).decode()
-    set_setting("qr_logo_b64", b64_data)
-    return jsonify(ok=True, logo_b64=b64_data)
-
-# ============================================================
 #              LOGIN HTML + DASHBOARD HTML
 # ============================================================
 LOGIN_HTML = r"""<!DOCTYPE html>
@@ -2769,7 +2478,6 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
 input,select,textarea{width:100%;padding:10px 12px;border-radius:10px;background:rgba(2,8,16,.9);
   border:1px solid rgba(0,229,255,.18);color:var(--txt);font-size:12.5px;outline:none;font-family:inherit}
 input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,229,255,.13)}
-input[type=file]{padding:8px;font-size:11px}
 .search{max-width:220px}
 label.fl{display:block;font-size:9.5px;letter-spacing:1.5px;color:var(--mut);margin:12px 0 6px;text-transform:uppercase;font-weight:700}
 .tbl-wrap{width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;
@@ -3021,23 +2729,6 @@ tr:hover td{background:rgba(0,229,255,.04)}
           <label class="fl">🌐 PUBLIC BASE URL</label>
           <div style="display:flex;gap:8px"><input id="publicUrl" placeholder="https://asgard-x5.up.railway.app">
             <button class="btn" onclick="savePublicUrl(this)">SAVE</button></div>
-
-          <hr style="margin:18px 0;border:0;border-top:1px solid var(--line)">
-          <h3 style="font-size:11.5px;letter-spacing:2px;margin-bottom:10px;color:var(--cyan)">🖼️ QR CODE CENTER LOGO</h3>
-          <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:12px;border-radius:12px;background:rgba(0,229,255,.05);border:1px solid rgba(0,229,255,.15)">
-            <div id="qrLogoPreviewBox" style="width:84px;height:84px;border-radius:12px;background:rgba(2,8,16,.8);border:1px dashed rgba(0,229,255,.35);display:grid;place-items:center;overflow:hidden;flex:0 0 84px">
-              <span style="font-size:10px;color:var(--mut)">NO LOGO</span>
-            </div>
-            <div style="flex:1;min-width:200px">
-              <input type="file" id="qrLogoFile" accept="image/png,image/jpeg,image/webp" style="margin-bottom:8px">
-              <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <button class="btn green" onclick="uploadQrLogo(this)">UPLOAD LOGO</button>
-                <button class="btn red" onclick="removeQrLogo(this)">REMOVE LOGO</button>
-              </div>
-              <div id="qrLogoStatus" style="font-size:10.5px;color:var(--mut);margin-top:6px">Upload PNG/JPG logo to show in center of payment QR</div>
-            </div>
-          </div>
-
           <hr style="margin:18px 0;border:0;border-top:1px solid var(--line)">
           <h3 style="font-size:11.5px;letter-spacing:2px;margin-bottom:10px;color:var(--cyan)">💳 FAMPAY GATEWAY</h3>
           <label class="fl">FAMPAY API KEY</label>
@@ -3569,42 +3260,6 @@ async function renderDocs(){
 }
 function copyBaseUrl(){ copyText(location.origin + '/api'); }
 
-async function loadQrLogo(){
-  const d = await jget('/admin/api/settings/qr-logo');
-  const box = $('#qrLogoPreviewBox');
-  if(d && d.ok && d.logo_b64){
-    box.innerHTML = '<img src="'+d.logo_b64+'" style="max-width:100%;max-height:100%;object-fit:contain">';
-    $('#qrLogoStatus').textContent = '✅ Logo active in center of payment QR';
-  } else {
-    box.innerHTML = '<span style="font-size:10px;color:var(--mut)">NO LOGO</span>';
-    $('#qrLogoStatus').textContent = 'No logo uploaded';
-  }
-}
-async function uploadQrLogo(btn){
-  const fileInput = $('#qrLogoFile');
-  if(!fileInput.files || !fileInput.files[0]) return toast('Select an image first','err');
-  const file = fileInput.files[0];
-  if(file.size > 900 * 1024) return toast('Max logo size 900KB','err');
-  const fd = new FormData();
-  fd.append('file', file);
-  if(btn){ btn.classList.add('loading'); btn.disabled = true; }
-  try {
-    const r = await fetch('/admin/api/settings/qr-logo', {
-      method: 'POST', credentials: 'same-origin', body: fd
-    });
-    const d = await r.json();
-    if(d && d.ok){ toast('QR Logo uploaded ✅'); fileInput.value=''; loadQrLogo(); }
-    else toast((d && d.error) || 'Upload failed', 'err');
-  } catch(e){ toast('Upload error','err'); }
-  finally { if(btn){ btn.classList.remove('loading'); btn.disabled = false; } }
-}
-async function removeQrLogo(btn){
-  if(!confirm('Remove QR center logo?')) return;
-  const r = await jsend('/admin/api/settings/qr-logo', 'DELETE', {}, btn);
-  if(r && r.ok){ toast('QR Logo removed'); $('#qrLogoFile').value=''; loadQrLogo(); }
-  else toast('Failed','err');
-}
-
 async function loadSettings(){
   const d = await jget('/admin/api/telegram/config');
   if(!d || !d.ok) return;
@@ -3619,7 +3274,6 @@ async function loadSettings(){
   $('#maintToggle').checked = !!d.maintenance;
   $('#botStatus').textContent = d.bot_running ? '✅ Polling active' : '⏸ Not running';
   $('#tgTokenStatus').textContent = d.token ? '✅ Token set (' + d.token.slice(-8) + ')' : 'Not set';
-  await loadQrLogo();
 }
 async function saveTgToken(btn){
   const r = await jsend('/admin/api/telegram/save-token', 'POST', {token: $('#tgToken').value.trim()}, btn);
