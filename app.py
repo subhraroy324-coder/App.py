@@ -1,6 +1,6 @@
 # ============================================================
-#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v12)
-#  Auto-Reseller 30d (50% OFF shown in Shop) · Remove Reseller
+#  SHAYAN_EXPLORER · OSINT API MARKETPLACE BOT (v13)
+#  FamPay Gateway · Auto-Reseller 30d · Full-Width UI
 # ============================================================
 
 import os, sqlite3, secrets, requests, threading, time, re, base64, json
@@ -36,6 +36,9 @@ MUSIC_API_BASE = os.environ.get("MUSIC_API_BASE", "https://music-downoader-api.f
 BRAND = os.environ.get("BRAND", "SHAYAN_EXPLORER")
 TELEGRAM_CONTACT = os.environ.get("TELEGRAM_CONTACT", "asgardx5").strip().lstrip("@")
 TELEGRAM_URL = f"https://t.me/{TELEGRAM_CONTACT}"
+
+# ✅ Default FamPay Gateway API Key
+DEFAULT_FAMPAY_API_KEY = "fam_4931e418dd77ad299762d65f7f6c9a5e525db6d7"
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
@@ -224,8 +227,7 @@ def get_bot_secret(): return get_setting("tg_webhook_secret") or os.environ.get(
 def get_public_url(): return get_setting("public_base_url") or os.environ.get("PUBLIC_BASE_URL", "")
 def get_channel_id(): return get_setting("tg_channel_id", "")
 def get_support_username(): return get_setting("support_username", TELEGRAM_CONTACT).lstrip("@")
-def get_razorpay_id(): return get_setting("razorpay_key_id", "")
-def get_razorpay_secret(): return get_setting("razorpay_key_secret", "")
+def get_fampay_key(): return get_setting("fampay_api_key", DEFAULT_FAMPAY_API_KEY)
 def is_maintenance(): return get_setting("maintenance_mode", "0") == "1"
 def is_admin_user(tg_id):
     a = get_bot_chat().strip()
@@ -252,7 +254,6 @@ def _tool_emoji_from_endpoint(endpoints_str):
     return TOOL_EMOJI.get(first, "📦")
 
 def is_active_reseller(user):
-    """True ONLY if approved AND reseller_expires_at is in the future."""
     if not user: return False
     if user.get("reseller_status") != "approved": return False
     exp = parse_iso(user.get("reseller_expires_at"))
@@ -260,7 +261,6 @@ def is_active_reseller(user):
     return now_utc() < exp
 
 def refresh_user_reseller_status(user):
-    """If reseller_status is approved but expired, treat as none/expired."""
     if not user: return user
     if user.get("reseller_status") == "approved":
         exp = parse_iso(user.get("reseller_expires_at"))
@@ -366,6 +366,9 @@ def init_db():
         except sqlite3.OperationalError: pass
         try: c.execute("ALTER TABLE users ADD COLUMN reseller_expires_at TEXT")
         except sqlite3.OperationalError: pass
+        # Migrate old razorpay columns to fampay (optional)
+        try: c.execute("ALTER TABLE wallet_txns ADD COLUMN fampay_order_id TEXT DEFAULT ''")
+        except sqlite3.OperationalError: pass
         c.commit()
     finally:
         c.close()
@@ -446,44 +449,39 @@ def log_request(key, name, tool, query, status):
               status, iso(now_utc())))
 
 # ============================================================
-#              RAZORPAY · Payment Link + QR
+#              FAMPAY GATEWAY · API helpers
 # ============================================================
-def _rp_auth():
-    return base64.b64encode(f"{get_razorpay_id()}:{get_razorpay_secret()}".encode()).decode()
+FAMPAY_BASE = "https://famgateway.in"
 
-def razorpay_create_payment_link(amount_inr, description, tg_id):
-    if not get_razorpay_id() or not get_razorpay_secret():
-        return {"error": "Razorpay keys not configured in admin panel"}
+def fampay_create_order(amount_inr, tg_id, customer_name=""):
+    api_key = get_fampay_key()
+    if not api_key:
+        return {"error": "FamPay API key not configured"}
     try:
         payload = {
-            "amount": int(round(amount_inr * 100)),
-            "currency": "INR",
-            "description": description,
-            "notes": {"tg_id": str(tg_id), "source": "shayan_wallet"},
+            "api_key": api_key,
+            "amount": float(round(amount_inr, 2)),
+            "customer_name": customer_name or f"User {tg_id}",
         }
-        r = requests.post(
-            "https://api.razorpay.com/v1/payment_links",
-            headers={"Authorization": f"Basic {_rp_auth()}", "Content-Type": "application/json"},
-            json=payload, timeout=25)
+        r = requests.post(f"{FAMPAY_BASE}/api/create-order", json=payload, timeout=25)
         data = r.json()
-        if r.status_code != 200 or "error" in data:
-            err = data.get("error", {})
-            return {"error": err.get("description") or err.get("code") or f"HTTP {r.status_code}"}
-        return data
+        if r.status_code != 200 or data.get("status") != "success":
+            return {"error": data.get("message") or data.get("error") or f"HTTP {r.status_code}"}
+        return data.get("data", {})
     except Exception as e:
         return {"error": f"Network error: {e}"}
 
-def razorpay_payment_link_status(link_id):
+def fampay_check_order(order_id):
+    api_key = get_fampay_key()
+    if not api_key:
+        return {"error": "FamPay API key not configured"}
     try:
         r = requests.get(
-            f"https://api.razorpay.com/v1/payment_links/{link_id}",
-            headers={"Authorization": f"Basic {_rp_auth()}"}, timeout=15)
+            f"{FAMPAY_BASE}/api/verify-order.php",
+            params={"api_key": api_key, "order_id": order_id}, timeout=15)
         return r.json()
     except Exception as e:
         return {"error": str(e)}
-
-def make_qr_image_url(text):
-    return f"https://api.qrserver.com/v1/create-qr-code/?size=420x420&data={requests.utils.quote(text, safe='')}&bgcolor=ffffff&color=000000&margin=12"
 
 # ============================================================
 #              TELEGRAM BOT CORE
@@ -632,7 +630,6 @@ def main_menu_kb(tg_id=None):
         [{"text": "📖 HOW TO PURCHASE", "callback_data": "howto"}, {"text": "🎬 PURCHASE TUTORIAL", "callback_data": "tutorial"}],
         [{"text": "🆘 HELP & SUPPORT", "callback_data": "support"}],
     ]
-    # Show Become a Reseller ONLY if not currently active reseller (expired users will see it again!)
     if not is_res:
         kb.append([{"text": "💼 BECOME A RESELLER (50% OFF)", "callback_data": "reseller"}])
 
@@ -644,7 +641,6 @@ def back_kb(target="menu"):
     return {"inline_keyboard": [[{"text": "🔙 BACK TO MAIN MENU", "callback_data": target}]]}
 
 def shop_kb(tg_id=None):
-    """Full-width single-row buttons with custom emoji + reseller 50% price shown directly."""
     user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,)) if tg_id else None
     is_res = is_active_reseller(user)
 
@@ -666,14 +662,12 @@ def shop_kb(tg_id=None):
             else:
                 min_price = ""
             lock = " 🔧 MAINT" if maint else ""
-            tag = " 🎉50%OFF" if is_res else ""
             label = f"{emo} {p['name']}{lock}{min_price}"
             kb.append([{"text": label, "callback_data": f"product_{p['id']}"}])
     kb.append([{"text": "🔙 BACK TO MAIN MENU", "callback_data": "menu"}])
     return {"inline_keyboard": kb}
 
 def product_kb(pid, tg_id=None):
-    """Full-width single-row plan buttons showing reseller 50% price if active."""
     p = db_one("SELECT * FROM api_products WHERE id=?", (pid,))
     if not p: return back_kb("shop")
     user = db_one("SELECT * FROM users WHERE tg_id=?", (tg_id,)) if tg_id else None
@@ -700,7 +694,6 @@ def product_kb(pid, tg_id=None):
             kb.append([{"text": f"{label} — ₹{show_price:.0f}", "callback_data": f"buy_{pid}_{key}"}])
     if not kb:
         kb.append([{"text": "⚠️ PRICING NOT SET", "callback_data": "noop"}])
-    # Hide upgrade button when already active reseller!
     if not is_res:
         price_rs = float(get_setting("reseller_price", "149"))
         kb.append([{"text": f"⭐ UPGRADE TO RESELLER — ₹{price_rs:.0f}", "callback_data": "reseller"}])
@@ -921,14 +914,13 @@ def handle_reseller_apply(chat_id, message_id, tg_id):
         return
 
     new_bal = round(u["wallet"] - price, 2)
-    expires_at = iso(now_utc() + timedelta(days=30))  # 1 Month validity
+    expires_at = iso(now_utc() + timedelta(days=30))
     db_write("UPDATE users SET wallet=?, reseller_status='approved', reseller_expires_at=? WHERE tg_id=?",
              (new_bal, expires_at, tg_id))
     db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,description,created_at) VALUES (?,?,?,?,?,?)",
              (tg_id, price, "deduct", "success", "Reseller monthly fee (30 days)", iso(now_utc())))
 
     exp_s = parse_iso(expires_at).strftime("%d %b %Y · %H:%M UTC")
-    # Notify admin
     admin_chat = get_bot_chat()
     if admin_chat:
         _tg_send(admin_chat,
@@ -1069,22 +1061,17 @@ def complete_buy_with_name(chat_id, tg_id, custom_name):
              {"inline_keyboard": kb})
 
 # ============================================================
-#              ADD FUND · Payment Link + QR
+#              ADD FUND · FamPay Gateway (QR + Link)
 # ============================================================
 def start_addfund(chat_id, message_id, cb_id, tg_id):
-    if not get_razorpay_id() or not get_razorpay_secret():
-        _tg_answer_cb(cb_id, "Gateway not configured", True)
-        _tg_edit(chat_id, message_id,
-                 "⚠️ <b>Payment gateway not configured.</b>\n\nPlease contact admin.",
-                 back_kb("menu")); return
     TG_STATE[tg_id] = {"step": "awaiting_fund_amount"}
     _tg_answer_cb(cb_id)
     _tg_edit(chat_id, message_id,
-             "💳 <b>ADD FUND TO WALLET</b>\n"
+             "💳 <b>ADD FUND TO WALLET (FamPay UPI)</b>\n"
              "━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
              "💵 <b>Enter amount in ₹</b> (minimum ₹1)\n\n"
              "📝 Example: <code>100</code>\n\n"
-             "💡 <i>You'll get a QR code to scan.</i>",
+             "💡 <i>You'll get a UPI QR code to scan.</i>",
              {"inline_keyboard": [[{"text": "❌ CANCEL", "callback_data": "menu"}]]})
 
 def handle_fund_amount(chat_id, tg_id, text):
@@ -1099,70 +1086,71 @@ def handle_fund_amount(chat_id, tg_id, text):
         _tg_send(chat_id, "❌ Maximum amount is ₹100000."); return
 
     TG_STATE.pop(tg_id, None)
-    loading = _tg_send(chat_id, f"⏳ Generating payment QR for ₹{amt:.2f}...")
+    loading = _tg_send(chat_id, f"⏳ Generating FamPay UPI QR for ₹{amt:.2f}...")
 
-    link = razorpay_create_payment_link(amt, f"Wallet top-up ₹{amt}", tg_id)
-    if "error" in link:
+    order_data = fampay_create_order(amt, tg_id, customer_name=f"User {tg_id}")
+    if "error" in order_data:
         if loading and loading.get("ok"): _tg_delete(chat_id, loading["result"]["message_id"])
-        _tg_send(chat_id, f"❌ <b>Payment error</b>\n\n{link['error']}")
+        _tg_send(chat_id, f"❌ <b>FamPay error</b>\n\n{order_data['error']}")
         return
-    if "short_url" not in link:
+    if "qr_url" not in order_data:
         if loading and loading.get("ok"): _tg_delete(chat_id, loading["result"]["message_id"])
-        _tg_send(chat_id, "❌ Invalid response from payment gateway.")
+        _tg_send(chat_id, "❌ Invalid response from FamPay.")
         return
 
-    link_id = link["id"]
-    short_url = link["short_url"]
-    qr_url = make_qr_image_url(short_url)
+    order_id = order_data["order_id"]
+    qr_url = order_data["qr_url"]
+    checkout_url = order_data.get("checkout_url", "")
+    payable = order_data.get("payable_amount", amt)
 
-    db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,razorpay_qr_id,description,created_at) VALUES (?,?,?,?,?,?,?)",
-             (tg_id, amt, "add", "pending", link_id, f"Wallet top-up ₹{amt}", iso(now_utc())))
+    db_write("INSERT INTO wallet_txns(tg_id,amount,type,status,fampay_order_id,description,created_at) VALUES (?,?,?,?,?,?,?)",
+             (tg_id, amt, "add", "pending", order_id, f"Wallet top-up ₹{amt}", iso(now_utc())))
 
     if loading and loading.get("ok"): _tg_delete(chat_id, loading["result"]["message_id"])
 
     caption = (
-        f"💳 <b>Pay ₹{amt:.2f} to Add Fund</b>\n"
+        f"💳 <b>Pay ₹{payable} via FamPay UPI</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"📱 <b>Scan QR with any UPI App</b>\n"
         f"   (GPay · PhonePe · Paytm · BHIM)\n\n"
         f"⏰ <b>Valid for 5 minutes</b>\n"
         f"💡 <i>Wallet credited automatically after payment.</i>"
     )
-    msg = _tg_photo(chat_id, qr_url, caption=caption,
-                    reply_markup={"inline_keyboard": [
-                        [{"text": "🔗 PAY VIA LINK", "url": short_url}],
-                        [{"text": "📋 COPY LINK", "copy_text": {"text": short_url}}],
-                        [{"text": "❌ CANCEL", "callback_data": "menu"}]
-                    ]})
+    kb = []
+    if checkout_url:
+        kb.append([{"text": "🔗 PAY VIA LINK", "url": checkout_url}])
+    if qr_url:
+        kb.append([{"text": "📋 COPY QR LINK", "copy_text": {"text": qr_url}}])
+    kb.append([{"text": "❌ CANCEL", "callback_data": "menu"}])
+    msg = _tg_photo(chat_id, qr_url, caption=caption, reply_markup={"inline_keyboard": kb})
     if not msg or not msg.get("ok"):
-        msg = _tg_send(chat_id,
-                       f"💳 <b>Pay ₹{amt:.2f}</b>\n\n🔗 {short_url}\n\n<i>Wallet credited after payment.</i>",
-                       {"inline_keyboard": [
-                           [{"text": "💳 OPEN PAYMENT PAGE", "url": short_url}],
-                           [{"text": "📋 COPY LINK", "copy_text": {"text": short_url}}],
-                           [{"text": "❌ CANCEL", "callback_data": "menu"}]
-                       ]})
+        # Fallback: send text with link
+        fallback_text = f"💳 <b>Pay ₹{payable}</b>\n\n"
+        if checkout_url: fallback_text += f"🔗 {checkout_url}\n"
+        if qr_url: fallback_text += f"🖼 QR: {qr_url}\n"
+        msg = _tg_send(chat_id, fallback_text, {"inline_keyboard": kb})
         if not msg or not msg.get("ok"):
             _tg_send(chat_id, "❌ Could not send payment info.")
             return
 
     sent_mid = msg["result"]["message_id"]
-    threading.Thread(target=poll_payment_link,
-                     args=(chat_id, sent_mid, link_id, amt, tg_id), daemon=True).start()
+    threading.Thread(target=poll_fampay_order,
+                     args=(chat_id, sent_mid, order_id, amt, tg_id), daemon=True).start()
 
-def poll_payment_link(chat_id, message_id, link_id, amount, tg_id):
+def poll_fampay_order(chat_id, message_id, order_id, amount, tg_id):
     for _ in range(100):
         time.sleep(3)
-        res = razorpay_payment_link_status(link_id)
+        res = fampay_check_order(order_id)
         if "error" in res: continue
         status = res.get("status", "")
-        if status == "paid":
-            paid_amt = res.get("amount_paid", int(amount * 100)) / 100.0
+        if status == "success":
+            data = res.get("data", {})
+            paid_amt = float(data.get("amount", amount))
             u = ensure_user(tg_id)
             new_bal = round((u["wallet"] if u else 0) + paid_amt, 2)
             db_write("UPDATE users SET wallet=? WHERE tg_id=?", (new_bal, tg_id))
-            db_write("UPDATE wallet_txns SET status='success', razorpay_payment_id=? WHERE razorpay_qr_id=?",
-                     (res.get("id", ""), link_id))
+            db_write("UPDATE wallet_txns SET status='success', razorpay_payment_id=? WHERE fampay_order_id=?",
+                     (data.get("transaction_id", ""), order_id))
             try: _tg_delete(chat_id, message_id)
             except Exception: pass
             _tg_send(chat_id,
@@ -1170,16 +1158,16 @@ def poll_payment_link(chat_id, message_id, link_id, amount, tg_id):
                      f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                      f"💰 <b>Added to Wallet:</b> ₹{paid_amt:.2f}\n"
                      f"💳 <b>New Balance:</b> ₹{new_bal:.2f}\n"
-                     f"🧾 <b>Payment ID:</b> <code>{res.get('id','')}</code>\n\n"
+                     f"🧾 <b>UTR:</b> <code>{data.get('utr','')}</code>\n\n"
                      f"🎉 Your ₹{paid_amt:.2f} has been added to your fund!",
                      {"inline_keyboard": [
                          [{"text": "🛍️ API SHOP", "callback_data": "shop"}],
                          [{"text": "🏠 MAIN MENU", "callback_data": "menu"}]
                      ]})
             return
-        if status in ("cancelled", "expired"):
+        if status == "expired":
             break
-    db_write("UPDATE wallet_txns SET status='failed' WHERE razorpay_qr_id=?", (link_id,))
+    db_write("UPDATE wallet_txns SET status='failed' WHERE fampay_order_id=?", (order_id,))
     try: _tg_delete(chat_id, message_id)
     except Exception: pass
     _tg_send(chat_id, "⏰ <b>Payment timeout.</b>\n\n💡 Try again with a fresh QR.",
@@ -1470,8 +1458,8 @@ def show_admin_settings(chat_id, message_id):
         f"💼 <b>Reseller Price:</b> ₹{get_setting('reseller_price','149')}\n"
         f"🆘 <b>Support:</b> @{get_support_username()}\n"
         f"📢 <b>Channel:</b> {get_channel_id() or 'Not set'}\n"
-        f"💳 <b>Razorpay:</b> {'✅ Configured' if get_razorpay_id() else '❌ Not set'}\n\n"
-        f"💡 <i>Use web admin panel for full settings including Razorpay keys and bot token.</i>"
+        f"💳 <b>FamPay:</b> ✅ Configured\n\n"
+        f"💡 <i>Use web admin panel for full settings including FamPay API key and bot token.</i>"
     )
     _tg_edit(chat_id, message_id, text, {"inline_keyboard": [
         [{"text": "🔧 TOGGLE MAINTENANCE", "callback_data": "adm_maint"}],
@@ -2238,8 +2226,7 @@ def api_tg_config():
     return jsonify(ok=True, token=get_bot_token(), chat_id=get_bot_chat(),
                    secret=get_bot_secret(), public_url=get_public_url() or _public_base(),
                    channel_id=get_channel_id(), support_username=get_support_username(),
-                   razorpay_key_id=get_razorpay_id(),
-                   razorpay_key_secret_set=bool(get_razorpay_secret()),
+                   fampay_key_set=bool(get_fampay_key()),
                    maintenance=is_maintenance(),
                    reseller_price=get_setting("reseller_price", "149"),
                    bot_running=TG_POLL_RUNNING)
@@ -2284,15 +2271,14 @@ def api_tg_save_support():
     set_setting("support_username", (d.get("support_username") or "").strip().lstrip("@"))
     return jsonify(ok=True)
 
-@app.route("/admin/api/telegram/save-razorpay", methods=["POST"])
+@app.route("/admin/api/telegram/save-fampay", methods=["POST"])
 @super_admin_required
-def api_tg_save_razorpay():
+def api_tg_save_fampay():
     d = request.get_json(silent=True) or {}
-    key_id = (d.get("key_id") or "").strip()
-    key_secret = (d.get("key_secret") or "").strip()
-    if key_id: set_setting("razorpay_key_id", key_id)
-    if key_secret: set_setting("razorpay_key_secret", key_secret)
-    return jsonify(ok=True, key_id_set=bool(get_razorpay_id()), key_secret_set=bool(get_razorpay_secret()))
+    key = (d.get("api_key") or "").strip()
+    if key:
+        set_setting("fampay_api_key", key)
+    return jsonify(ok=True, fampay_key_set=bool(get_fampay_key()))
 
 @app.route("/admin/api/telegram/save-reseller-price", methods=["POST"])
 @super_admin_required
@@ -2744,10 +2730,15 @@ tr:hover td{background:rgba(0,229,255,.04)}
           <div style="display:flex;gap:8px"><input id="publicUrl" placeholder="https://asgard-x5.up.railway.app">
             <button class="btn" onclick="savePublicUrl(this)">SAVE</button></div>
           <hr style="margin:18px 0;border:0;border-top:1px solid var(--line)">
-          <h3 style="font-size:11.5px;letter-spacing:2px;margin-bottom:10px;color:var(--cyan)">💳 RAZORPAY</h3>
-          <label class="fl">KEY ID</label><input id="rpKeyId" placeholder="rzp_live_...">
-          <label class="fl">KEY SECRET</label><input id="rpKeySecret" placeholder="secret" type="password">
-          <div style="margin-top:10px"><button class="btn green" onclick="saveRazorpay(this)">SAVE RAZORPAY</button></div>
+          <h3 style="font-size:11.5px;letter-spacing:2px;margin-bottom:10px;color:var(--cyan)">💳 FAMPAY GATEWAY</h3>
+          <label class="fl">FAMPAY API KEY</label>
+          <div style="display:flex;gap:8px">
+            <input id="fpApiKey" placeholder="fam_..." type="text">
+            <button class="btn green" onclick="saveFamPay(this)">SAVE FAMPAY</button>
+          </div>
+          <div style="font-size:10.5px;color:var(--mut);margin-top:8px">
+            🔑 Get key from <a href="https://famgateway.in" target="_blank" style="color:var(--cyan)">famgateway.in</a> dashboard.
+          </div>
           <hr style="margin:18px 0;border:0;border-top:1px solid var(--line)">
           <h3 style="font-size:11.5px;letter-spacing:2px;margin-bottom:10px;color:var(--cyan)">🚀 BOT CONTROL</h3>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -3278,8 +3269,8 @@ async function loadSettings(){
   $('#supportUser').value = d.support_username || '';
   $('#resellerPrice').value = d.reseller_price || 149;
   $('#publicUrl').value = d.public_url || location.origin;
-  $('#rpKeyId').value = d.razorpay_key_id || '';
-  $('#rpKeySecret').placeholder = d.razorpay_key_secret_set ? '●●●●● (saved)' : 'secret';
+  $('#fpApiKey').value = '';
+  $('#fpApiKey').placeholder = d.fampay_key_set ? '●●●●● (saved)' : 'fam_...';
   $('#maintToggle').checked = !!d.maintenance;
   $('#botStatus').textContent = d.bot_running ? '✅ Polling active' : '⏸ Not running';
   $('#tgTokenStatus').textContent = d.token ? '✅ Token set (' + d.token.slice(-8) + ')' : 'Not set';
@@ -3309,11 +3300,11 @@ async function savePublicUrl(btn){
   const r = await jsend('/admin/api/settings/public-url', 'POST', {url: $('#publicUrl').value.trim()}, btn);
   toast(r&&r.ok?'Saved':'Failed', r&&r.ok?'ok':'err');
 }
-async function saveRazorpay(btn){
-  const r = await jsend('/admin/api/telegram/save-razorpay', 'POST', {
-    key_id: $('#rpKeyId').value.trim(), key_secret: $('#rpKeySecret').value.trim()
+async function saveFamPay(btn){
+  const r = await jsend('/admin/api/telegram/save-fampay', 'POST', {
+    api_key: $('#fpApiKey').value.trim()
   }, btn);
-  if(r && r.ok){ toast('Saved'); $('#rpKeySecret').value = ''; loadSettings(); }
+  if(r && r.ok){ toast('FamPay key saved'); $('#fpApiKey').value = ''; loadSettings(); }
   else toast(r && r.error || 'Failed','err');
 }
 async function toggleMaintenance(){
