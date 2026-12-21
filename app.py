@@ -29,7 +29,7 @@ ADMIN_USER = os.environ.get("ADMIN_USER", "vernex")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "vernex@16vx")
 SECRET_KEY = os.environ.get("SECRET_KEY", "shayan-explorer-super-secret-key")
 
-UPSTREAM_BASE = os.environ.get("UPSTREAM_BASE", "https://ft-osint-api.duckdns.org/api").rstrip("/")
+UPSTREAM_BASE = os.environ.get("UPSTREAM_BASE", "https://ftosint.world/api").rstrip("/")
 UPSTREAM_KEY  = os.environ.get("UPSTREAM_KEY", "explorer16")
 MUSIC_API_BASE = os.environ.get("MUSIC_API_BASE", "https://music-downoader-api.froxtdevil.workers.dev").rstrip("/")
 
